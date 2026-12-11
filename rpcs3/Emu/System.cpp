@@ -2,6 +2,12 @@
 #include "VFS.h"
 #include "Emu/android_app_state.h"
 #include "Utilities/bin_patch.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include "ios_free_space.h"
+#endif
+#endif
 #include "Emu/Memory/vm.h"
 #include "Emu/emu_callbacks.h"
 #include "Emu/System.h"
@@ -123,6 +129,9 @@ extern f64 get_cpu_program_usage_percent(u64 hash);
 [[noreturn]] void report_fatal_error(std::string_view text, bool is_html = false, bool include_help_text = true);
 
 void initialize_timebased_time(u64 timebased_init, bool reset = false);
+#ifdef __APPLE__
+void amend_guest_time_for_pause(u64 paused_us);
+#endif
 
 namespace atomic_wait
 {
@@ -198,8 +207,14 @@ void Emulator::CallFromMainThread(std::function<void()>&& func, atomic_t<u32>* w
 {
 	ensure(func);
 
+#ifdef __APPLE__
+	// libc++ leaves a moved-from std::function holding its target, so exchange it to make the main thread its last owner.
+	std::function<void()> final_func = [this, before = IsStopped(true), track_emu_state, thread_name = thread_ctrl::get_name(), src = src_loc
+		, count = (stop_ctr == umax ? +m_stop_ctr : stop_ctr), func = std::exchange(func, nullptr)]
+#else
 	std::function<void()> final_func = [this, before = IsStopped(true), track_emu_state, thread_name = thread_ctrl::get_name(), src = src_loc
 		, count = (stop_ctr == umax ? +m_stop_ctr : stop_ctr), func = std::move(func)]
+#endif
 	{
 		const bool call_it = (!track_emu_state || (count == m_stop_ctr && before == IsStopped(true)));
 
@@ -569,6 +584,7 @@ extern void dump_executable(std::span<const u8> data, const ppu_module<lv2_obj>*
 			{
 				out.trunc(0);
 				out.write(data.data(), data.size());
+				sys_log.success("Saved decrypted ELF at %s", file_path);
 			}
 		}
 		else
@@ -584,6 +600,14 @@ extern void dump_executable(std::span<const u8> data, const ppu_module<lv2_obj>*
 
 void Emulator::Init()
 {
+	// The games list was first read when the global Emulator was constructed. Where the config directory is only
+	// known later (Android sets it before calling Init), that read found nothing: reload it now, unless entries
+	// added since then are still waiting to be saved. Contributed by k1r4ct (PR #221).
+	if (!m_games_config.is_dirty())
+	{
+		m_games_config.load();
+	}
+
 	// Log LLVM version
 	if (static bool logged_llvm = false; !logged_llvm)
 	{
@@ -1548,6 +1572,9 @@ namespace
 		fs::device_stat ds{};
 		if (fs::statfs(vfs::get("/dev_hdd0"), ds))
 		{
+#if TARGET_OS_IPHONE
+			ds.avail_free = armsx3_important_free_bytes(vfs::get("/dev_hdd0").c_str(), ds.avail_free);
+#endif
 			const u64 margin = 64ull << 20;
 			if (ds.avail_free < total_bytes + margin)
 			{
@@ -1698,6 +1725,13 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 		{
 			m_ar = make_savestate_reader(m_path);
 
+#if defined(__APPLE__) || defined(__ANDROID__)
+			// A refused state ends the load here; otherwise Load goes on to boot the state file as a game.
+			if (!m_ar && m_path.ends_with(".zst"))
+			{
+				return game_boot_result::savestate_corrupted;
+			}
+#endif
 			m_boot_source_type = CELL_GAME_GAMETYPE_SYS;
 		}
 	}
@@ -1793,10 +1827,20 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			reserved_count -= (header.flag_versions_is_following_data ? 0 : 1);
 			reserved_count -= (contains_version ? 0 : 1);
 
+#ifdef __APPLE__
+			// The first reserved byte is 1 when the state was saved without the game's cache folder
+			const u8 hdd1_left_out = m_ar->pop<u8>();
+
+			if (hdd1_left_out > 1 || !load_and_check_reserved(*m_ar, reserved_count - 1))
+			{
+				return game_boot_result::savestate_version_unsupported;
+			}
+#else
 			if (!load_and_check_reserved(*m_ar, reserved_count))
 			{
 				return game_boot_result::savestate_version_unsupported;
 			}
+#endif
 
 			argv.clear();
 			klic.clear();
@@ -1879,7 +1923,25 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			if (!hdd1.empty())
 			{
 				hdd1 = rpcs3::utils::get_hdd1_dir() + "caches/" + hdd1 + "/";
+#ifdef __APPLE__
+				if (hdd1_left_out)
+				{
+					// load_tar would wipe the cache on disk, and the game's restored files point into it
+					if (const usz size = m_ar->pop<usz>(); size != 0)
+					{
+						fmt::throw_exception("Savestate saved without the HDD1 cache holds a TAR (size=0x%x, path='%s', ar: %s)", size, hdd1, *m_ar);
+					}
+
+					fs::write_file<true>(get_syscache_state_corruption_indicator_file_path(hdd1), fs::write_new);
+					sys_log.success("Kept the contents of directory '%s' that are on disk", hdd1);
+				}
+				else
+				{
+					load_tar(hdd1, get_syscache_state_corruption_indicator_file_path(hdd1));
+				}
+#else
 				load_tar(hdd1, get_syscache_state_corruption_indicator_file_path(hdd1));
+#endif
 			}
 
 			for (const std::string hdd0_game = rpcs3::utils::get_hdd0_dir() + "game/";;)
@@ -1936,6 +1998,10 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 				sys_log.notice("Savestate: Loading iso archive");
 
 				load_iso(disc_info);
+#ifdef __APPLE__
+				// Restart() boots m_path_real when m_path is on the ISO device
+				m_path_real = disc_info;
+#endif
 				m_path = iso_device::virtual_device_name + "/" + argv[0];
 
 				resolve_path_as_vfs_path = false;
@@ -2122,30 +2188,47 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			// saying which of a dozen causes it was. Decide it here, while the reason is knowable.
 			{
 				const auto device = fs::get_virtual_device(iso_device::virtual_device_name + "/");
-				const auto iso_dev = dynamic_cast<const iso_device*>(device.get());
+				const auto iso_dev = dynamic_cast<iso_device*>(device.get());
 
+				// The directory tree is read as stored, before any key is involved, so a key is never
+				// why it did not parse.
 				if (!iso_dev || !iso_dev->archive_valid())
+				{
+					sys_log.error("Cannot read ISO '%s': the disc filesystem did not parse. The "
+						"image may be truncated or incomplete -- check that it copied whole, and "
+						"that the volume holding it can store a file that large.", m_path);
+					return game_boot_result::invalid_file_or_folder;
+				}
+
+				// An encrypted (Redump) disc keeps its directory tree in the clear, so without its key it
+				// opens and lists like any other, and only its files come back as ciphertext. The boot
+				// then failed later on whatever it read first, as a bare "invalid file or folder" with
+				// nothing about the key. Testers who had the keys could not tell what was wrong with them.
+				if (iso_dev->content_state() == iso_content_state::unreadable)
 				{
 					std::string key_path;
 
 					switch (iso_file_decryption::check_type(m_path, &key_path))
 					{
-					case iso_type_status::ERROR_OPENING_KEY:
-						sys_log.error("Cannot read ISO '%s'. If this is an encrypted (redump) disc "
-							"image, put its matching '.dkey' or '.key' file next to the ISO, or in '%s'.",
-							m_path, rpcs3::utils::get_redump_key_dir());
-						return game_boot_result::decryption_error;
+					case iso_type_status::REDUMP_ISO:
+						sys_log.error("Cannot read ISO '%s': it is an encrypted disc image, and its key "
+							"file '%s' does not decrypt it. That is the key of another disc, or of another "
+							"version of this one.", m_path, key_path);
+						break;
 
 					case iso_type_status::ERROR_PROCESSING_KEY:
-						sys_log.error("Cannot read ISO '%s': the disc key '%s' was rejected.", m_path, key_path);
-						return game_boot_result::decryption_error;
+						sys_log.error("Cannot read ISO '%s': it is an encrypted disc image, and its key "
+							"file '%s' is not a disc key (32 hexadecimal characters).", m_path, key_path);
+						break;
 
 					default:
-						sys_log.error("Cannot read ISO '%s': the disc filesystem did not parse. The "
-							"image may be truncated or incomplete -- check that it copied whole, and "
-							"that the volume holding it can store a file that large.", m_path);
-						return game_boot_result::invalid_file_or_folder;
+						sys_log.error("Cannot read ISO '%s': it is an encrypted disc image, and no key file "
+							"was found for it. Put its '.dkey' or '.key' file next to the ISO under the "
+							"same name, or in '%s'.", m_path, rpcs3::utils::get_redump_key_dir());
+						break;
 					}
+
+					return game_boot_result::decryption_error;
 				}
 			}
 
@@ -2517,7 +2600,7 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 			g_fxo->init<named_thread>("SPRX Loader"sv, [this, dir_queue, is_fast = m_precompilation_option.is_fast]() mutable
 			{
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 				// Apple Silicon W^X: this thread invokes ppu_initialize()
 				// and ppu_precompile(), which write into MAP_JIT pages.
 				// Without enabling write mode here, these writes segfault
@@ -3023,7 +3106,12 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 		bool had_been_decrypted = false;
 
 		// Check SELF header
+#ifdef __APPLE__
+		// A member of a cut-off disc image keeps its full size but reads nothing.
+		if (u32 magic = 0; elf_file.size() >= 4 && elf_file.read(magic) && magic == "SCE\0"_u32)
+#else
 		if (elf_file.size() >= 4 && elf_file.read<u32>() == "SCE\0"_u32)
+#endif
 		{
 			// Decrypt SELF
 			had_been_decrypted = true;
@@ -3620,11 +3708,23 @@ bool Emulator::Pause(bool freeze_emulation, bool show_resume_message)
 
 		auto refresh_l = [this, msg_ref, status]()
 		{
+#ifdef __ANDROID__
+			// ARMSX3: the notice fades in over a second, then the frame is drawn again only when
+			// something asks for it (android_app_state.h)
+			g_android_paused_redraw_until = get_system_time() + 1'200'000;
+#endif
+
 			while (*msg_ref && GetStatus(false) == status)
 			{
+#ifdef __ANDROID__
+				const bool redraw = get_system_time() < g_android_paused_redraw_until;
+#else
+				const bool redraw = true;
+#endif
+
 				// ARMSX3: out of sight there is nothing to draw it on, so no redraw and 4 checks a
 				// second instead of 30 (#196)
-				if (!g_android_app_backgrounded)
+				if (!g_android_app_backgrounded && redraw)
 				{
 					// Refresh Native UI
 					rsx::set_native_ui_flip();
@@ -3749,7 +3849,15 @@ void Emulator::Resume()
 	// Try to increment summary pause time
 	if (time)
 	{
+#ifdef __APPLE__
+		const u64 paused_us = get_system_time() - time;
+		m_pause_amend_time += paused_us;
+
+		// Guest clocks stand still while paused; games with a hang watchdog otherwise kill themselves on resume
+		amend_guest_time_for_pause(paused_us);
+#else
 		m_pause_amend_time += get_system_time() - time;
+#endif
 	}
 	else
 	{
@@ -4416,6 +4524,11 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 				read_used_savestate_versions(); // Reset version data
 				USING_SERIALIZATION_VERSION(global_version);
 
+#ifdef __APPLE__
+				// Read once so the header flag and the HDD1 section agree
+				const u8 hdd1_left_out = !g_cfg.savestate.include_game_cache;
+
+#endif
 				// Avoid duplicating TAR object memory because it can be very large
 				auto save_tar = [&](const std::string& path)
 				{
@@ -4458,10 +4571,22 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 
 					ar(std::string(path.substr(path.find_last_of(fs::delim) + 1)));
 
+#ifdef __APPLE__
+					if (!_path.empty() && hdd1_left_out)
+					{
+						ar(usz{});
+						sys_log.success("Left the contents of directory '%s' out of the savestate", _path);
+					}
+					else if (!_path.empty())
+					{
+						save_tar(_path);
+					}
+#else
 					if (!_path.empty())
 					{
 						save_tar(_path);
 					}
+#endif
 				};
 
 				auto save_hdd0 = [&]()
@@ -4509,7 +4634,12 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 				ar(GetTitleAndTitleID());
 				ar(std::string{}); // Possible user note
 
+#ifdef __APPLE__
+				ar(u8{hdd1_left_out});
+				ar(std::array<u8, 31>{}); // Reserved for future use
+#else
 				ar(std::array<u8, 32>{}); // Reserved for future use
+#endif
 
 				// Game mounted from archive
 				if (m_path.starts_with(iso_device::virtual_device_name + "/"))
@@ -5611,7 +5741,11 @@ bool Emulator::IsValidSfb(const std::string& path)
 
 	if (sfb_file)
 	{
+#ifdef __APPLE__
+		if (u32 magic = 0; sfb_file.size() < 4 || !sfb_file.read(magic) || magic != ".SFB"_u32)
+#else
 		if (sfb_file.size() < 4 || sfb_file.read<u32>() != ".SFB"_u32)
+#endif
 		{
 			sys_log.error("PS3_DISC.SFB file may be truncated or corrupted. (path='%s')", path);
 			return false;

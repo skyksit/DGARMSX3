@@ -45,6 +45,10 @@ namespace vk
 		u32 m_height = 0;
 		VkFormat m_surface_format = VK_FORMAT_B8G8R8A8_UNORM;
 
+		// Pre-rotation (see swapchain_WSI::init): clockwise quarter turns the images were created
+		// with as their preTransform. 0 = not turned, the images are the window's own shape.
+		u32 m_pre_rotation = 0;
+
 		virtual void init_swapchain_images(render_device& dev, u32 count) = 0;
 
 	public:
@@ -91,6 +95,32 @@ namespace vk
 			return m_height;
 		}
 
+		// Pre-rotation. get_width()/get_height() stay the window's own shape, which is what the
+		// frame is laid out and assembled in; a pre-rotated swapchain's IMAGES are turned, and a
+		// quarter turn swaps their axes. Only what writes into a swapchain image directly needs
+		// these (see VKGSRender::flip).
+		u32 get_pre_rotation() const
+		{
+			return m_pre_rotation;
+		}
+
+		u32 get_image_width() const
+		{
+			return (m_pre_rotation & 1) ? m_height : m_width;
+		}
+
+		u32 get_image_height() const
+		{
+			return (m_pre_rotation & 1) ? m_width : m_height;
+		}
+
+		// Whether the surface now asks for a different rotation than it did when this swapchain was
+		// built (the device was turned from one landscape to the other, which keeps the size).
+		virtual bool surface_rotation_changed()
+		{
+			return false;
+		}
+
 		const vk::render_device& get_device()
 		{
 			return dev;
@@ -104,6 +134,19 @@ namespace vk
 		bool is_headless() const
 		{
 			return (dev.get_present_queue() == VK_NULL_HANDLE);
+		}
+
+		// Plain images the renderer draws into while another producer owns the window (ZeroFG).
+		// Acquired and presented like any swapchain's, but with no semaphores and nothing shown.
+		virtual bool is_offscreen() const
+		{
+			return false;
+		}
+
+		// Frees those plain images now. The renderer's teardown calls it before the memory check in
+		// destroy_global_resources, which would otherwise report them as leaked.
+		virtual void release_offscreen()
+		{
 		}
 	};
 
@@ -207,6 +250,29 @@ namespace vk
 		// the old one was lost, and only once destroy_swapchain_only() has run.
 		void replace_surface(VkSurfaceKHR surface) { m_surface = surface; }
 
+		VkSurfaceKHR get_surface() const { return m_surface; }
+
+		// Offscreen mode (ZeroFG, Main Surface Authority). While ZeroFG's presenter owns the window
+		// this device must not have a VkSwapchainKHR on the surface (Android connects a window to one
+		// producer at a time), but the renderer goes on drawing every frame exactly as before. So the
+		// "swapchain" is a ring of plain images of the window's size: acquire hands out a free one,
+		// present gives it back, and no semaphore is involved (the frame is submitted as the headless
+		// swapchain's is). ZeroFG copies the finished frame out of the image before it is released.
+		//
+		// The switch takes effect at the next init(), which the caller runs after draining the device
+		// (VKGSRender::reinitialize_swapchain). The surface is kept either way.
+		bool is_offscreen() const override { return m_offscreen; }
+		void set_offscreen(bool on) { m_offscreen = on; }
+		void release_offscreen() override { release_offscreen_images(); }
+
+	private:
+		bool m_offscreen = false;
+		std::vector<std::unique_ptr<image>> m_offscreen_images;
+		std::vector<bool> m_offscreen_in_use;
+
+		bool init_offscreen();
+		void release_offscreen_images();
+
 	protected:
 		VkColorSpaceKHR m_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 		VkSwapchainKHR m_vk_swapchain = nullptr;
@@ -218,6 +284,10 @@ namespace vk
 		PFN_vkQueuePresentKHR _vkQueuePresentKHR = nullptr;
 
 		bool m_wm_reports_flag = false;
+
+		// The surface's currentTransform when this swapchain was built, whether or not it could be
+		// pre-rotated to it. See surface_rotation_changed().
+		VkSurfaceTransformFlagBitsKHR m_built_for_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 
 	protected:
 		void init_swapchain_images(render_device& dev, u32 preferred_count = 0) override;
@@ -242,10 +312,9 @@ namespace vk
 			return m_wm_reports_flag;
 		}
 
-		VkResult acquire_next_swapchain_image(VkSemaphore semaphore, u64 timeout, u32* result, VkFence fence) override
-		{
-			return vkAcquireNextImageKHR(dev, m_vk_swapchain, timeout, semaphore, fence, result);
-		}
+		bool surface_rotation_changed() override;
+
+		VkResult acquire_next_swapchain_image(VkSemaphore semaphore, u64 timeout, u32* result, VkFence fence) override;
 
 		void end_frame(command_buffer& /*cmd*/, u32 /*index*/) override
 		{}
@@ -259,7 +328,8 @@ namespace vk
 
 		VkImageLayout get_optimal_present_layout() const override
 		{
-			return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+			// Offscreen images are read by ZeroFG's capture (a copy) and presented by nobody.
+			return m_offscreen ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 		}
 	};
 

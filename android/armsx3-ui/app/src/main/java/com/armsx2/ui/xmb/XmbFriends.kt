@@ -134,7 +134,7 @@ internal fun xmbRpcnColumn(controller: XmbController, shown: Boolean, inGame: Bo
     val msgInviteDeclined = str("rpcn.invites.declined")
     val friendIcon = XmbIcon("explore_category_friend", "tex_Avatar_Default", "🙂")
     val requestIcon = XmbIcon("explore_category_friend", "item_tex_NewFriend", "➕")
-    val inviteIcon = XmbIcon("explore_category_friend", "item_tex_Invitation", "✉")
+    val inviteIcon = XmbIcon("explore_category_friend", "item_tex_Messages", "✉")
 
     // "" from the core is success; anything else is its own message, which says more than ours would.
     fun act(done: String, call: () -> String) {
@@ -489,7 +489,9 @@ private fun rememberRpcnPolling(shown: Boolean, inGame: Boolean) {
             // has an open to match.
             withContext(NonCancellable + rpcnSessionDispatcher) { Rpcs3Bridge.rpcnFriendsSession(true) }
             while (true) {
-                XmbRpcn.friends.value = parseRpcnFriends(withContext(Dispatchers.IO) { Rpcs3Bridge.rpcnGetFriends() })
+                val read = parseRpcnFriends(withContext(Dispatchers.IO) { Rpcs3Bridge.rpcnGetFriends() })
+                XmbRpcn.friends.value = read
+                if (read.signedIn) com.armsx2.ui.friends.RpcnRequestNotice.update(read.received)
                 if (inGame) XmbRpcn.invites.value = parseRpcnInvites(withContext(Dispatchers.IO) { Rpcs3Bridge.rpcnGetInvites() })
                 delay(2_000)
             }

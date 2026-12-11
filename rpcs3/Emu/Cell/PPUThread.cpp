@@ -30,6 +30,7 @@
 #include "lv2/sys_overlay.h"
 #include "lv2/sys_process.h"
 #include "lv2/sys_spu.h"
+#include "lv2/sys_timer.h"
 
 #ifdef LLVM_AVAILABLE
 #ifdef _MSC_VER
@@ -73,6 +74,8 @@
 
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
+#include <TargetConditionals.h>
+#include "ios_jit_dual_map.h"
 #endif
 
 extern atomic_t<u64> g_watchdog_hold_ctr;
@@ -218,7 +221,7 @@ extern bool jit_run_recoverable(const std::function<void()>& func, std::string& 
 
 static void ppu_break(ppu_thread&, ppu_opcode_t, be_t<u32>*, ppu_intrp_func*);
 
-extern void do_cell_atomic_128_store(u32 addr, const void* to_write);
+extern void do_cell_atomic_128_store(u32 addr, const void* to_write, bool lock_rsx = true);
 
 const auto ppu_gateway = build_function_asm<void(*)(ppu_thread*)>("ppu_gateway", [](native_asm& c, auto& args)
 {
@@ -414,7 +417,10 @@ const auto ppu_gateway = build_function_asm<void(*)(ppu_thread*)>("ppu_gateway",
 
 	// GHC scratchpad mem. If managed correctly (i.e no returns ever), GHC functions should never require a stack frame.
 	// We allocate a slab to use for all functions as they tail-call into each other.
-	c.sub(a64::sp, a64::sp, Imm(8192));
+	// 64 KiB, as upstream RPCS3 (#20125): PPU functions bigger than 8 KiB (Prototype 2, Max Payne 3
+	// need about 10 KiB) wrote past the slab into the caller's frame. The SPU gateway has its own,
+	// larger slab (SPU_GW_SCRATCH_SIZE).
+	c.sub(a64::sp, a64::sp, Imm(65536));
 
 	// Execute LLE call
 	c.blr(call_target);
@@ -423,7 +429,7 @@ const auto ppu_gateway = build_function_asm<void(*)(ppu_thread*)>("ppu_gateway",
 	c.bind(hv_ctx_pc);
 
 	// Clear scratchpad allocation
-	c.add(a64::sp, a64::sp, Imm(8192));
+	c.add(a64::sp, a64::sp, Imm(65536));
 
 	c.ldr(a64::x20, arm::Mem(a64::sp));
 	c.add(a64::sp, a64::sp, Imm(16));
@@ -3178,7 +3184,7 @@ void ppu_thread::cpu_wait(bs_t<cpu_flag> old)
 
 void ppu_thread::exec_task()
 {
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 	// Ensure correct state before executing JIT code
 	pthread_jit_write_protect_np(true);
 #endif
@@ -3382,6 +3388,19 @@ ppu_thread::ppu_thread(utils::serial& ar)
 
 	const u32 status = ar.pop<u32>();
 
+	// A savestate can catch a thread inside sys_cond_wait or _sys_lwcond_queue_wait while it already
+	// sits in the run queue: its timeout expired just before the save, so it was woken but had not yet
+	// left the wait. Restore it like a sleeping thread: do not re-queue it, replay the wait, and do not
+	// start the scheduler before the replayed wait has slept.
+	// Only LLE callers stopped on the sc instruction are detected. HLE wrappers (sysPrxForUser
+	// sys_lwcond_wait, codec modules) also keep state in optional_savestate_state, but they sit on an
+	// HLE stub and the sc check leaves them alone.
+	// Contributed by k1r4ct (PR #219).
+	const bool replay_wait = (status == PPU_THREAD_STATUS_RUNNABLE || status == PPU_THREAD_STATUS_ONPROC) &&
+		!optional_savestate_state->data.empty() &&
+		(gpr[11] == 107 /* sys_cond_wait */ || gpr[11] == 113 /* _sys_lwcond_queue_wait */) &&
+		vm::check_addr(cia) && vm::read32(cia) == ppu_instructions::SC(0);
+
 	switch (status)
 	{
 	case PPU_THREAD_STATUS_IDLE:
@@ -3403,7 +3422,8 @@ ppu_thread::ppu_thread(utils::serial& ar)
 				std::map<u32, ppu_thread*> awake_ppus;
 			};
 
-			g_fxo->get<awake_pushed>().awake_ppus[order] = this;
+			// A replayed wait is not re-queued; its slot stays (as nullptr) so the saved orders remain contiguous
+			g_fxo->get<awake_pushed>().awake_ppus[order] = replay_wait ? nullptr : this;
 
 			if (!std::exchange(g_fxo->get<awake_pushed>().pushed, true))
 			{
@@ -3415,14 +3435,18 @@ ppu_thread::ppu_thread(utils::serial& ar)
 					{
 						ensure(prev + 1 == ppu.first);
 						prev = ppu.first;
-						lv2_obj::awake(ppu.second);
+
+						if (ppu.second)
+						{
+							lv2_obj::awake(ppu.second);
+						}
 					}
 
 					g_fxo->get<awake_pushed>().awake_ppus.clear();
 				});
 			}
 		}
-		else
+		else if (!replay_wait)
 		{
 			lv2_obj::awake(this);
 		}
@@ -3463,8 +3487,13 @@ ppu_thread::ppu_thread(utils::serial& ar)
 			});
 		}
 
-		if (status == PPU_THREAD_STATUS_SLEEP)
+		if (status == PPU_THREAD_STATUS_SLEEP || replay_wait)
 		{
+			if (replay_wait)
+			{
+				ppu_log.notice("Loading PPU Thread [0x%x]: saved %s inside a blocking wait, replaying the wait", id, ppu_thread_status{status});
+			}
+
 			cmd_list
 			({
 				{ppu_cmd::ptr_call, 0},
@@ -3861,6 +3890,198 @@ static void ppu_kz3_desc_clear(u64 ea)
 	}
 }
 
+// Naughty Bear: Panic in Paradise (NPUB30828, NPEB01054; both trials share one executable).
+//
+// The game builds its graphics SPU's command stream from two PPU threads at once: main_thread and
+// "A2M Render Task Thread" run the same ~100 emitter functions, and each emitter loads the
+// stream's write pointer (0x010e9864), writes its command there and stores the pointer back, with
+// no lock. When two emitters overlap, one writes its command over the other's: in the dump that
+// pinned it, a lights command written from a stale pointer covered ten object draws and ran 8
+// bytes into the next one. The graphics SPU then dispatches garbage, overwrites its own code and
+// the game freezes (RPCS3 #18768, on PC too).
+//
+// The translator calls ppu_nb_stream_lock at each emitter's pointer load, ppu_nb_stream_unlock
+// at the store that publishes its last command, and both around the frame end's buffer swap, so
+// one emitter at a time owns the pointer. The sites come from a static pass over the executable
+// and each is checked against its instruction word before it is hooked (PPUTranslator.cpp); at
+// run time the load or store must also hit the pointer's address, or the call does nothing.
+static constexpr u32 s_nb_stream_ptr = 0x010e9864;
+static atomic_t<bool> s_nb_stream_lock_on{false};
+static atomic_t<u32> s_nb_stream_owner{0};
+static atomic_t<u32> s_nb_stream_owner_site{0};
+static thread_local u32 s_nb_stream_site = 0;
+static thread_local bool s_nb_stream_swap = false;
+static atomic_t<u64> s_nb_stream_waits{0};
+
+bool ppu_nb_stream_lock_part(u32 lo, u32 hi); // PPUTranslator.cpp
+
+bool ppu_nb_stream_lock_enabled()
+{
+	return s_nb_stream_lock_on.load();
+}
+
+void ppu_nb_stream_lock_reset(bool on)
+{
+	s_nb_stream_owner.release(0);
+	s_nb_stream_waits.release(0);
+	s_nb_stream_lock_on.release(on);
+
+	if (on)
+	{
+		ppu_log.notice("Naughty Bear: the graphics command stream's emitters take turns on its write pointer");
+	}
+}
+
+static void ppu_nb_stream_lock(ppu_thread& ppu, u64 site, u64 ea)
+{
+	if (static_cast<u32>(ea) != s_nb_stream_ptr)
+	{
+		// This path of the hooked load reads something else
+		return;
+	}
+
+	const u32 me = ppu.id;
+
+	if (s_nb_stream_owner.load() == me)
+	{
+		// Owning is on or off, never counted: an emitter that calls another emitter reloads the
+		// pointer afterwards (it must, or it would write over the callee's command), so the
+		// callee's release ends nothing the caller still needs, and the reload takes it again.
+		return;
+	}
+
+	u64 wait_start = 0;
+
+	for (u32 spins = 0;; spins++)
+	{
+		u32 old = 0;
+
+		if (s_nb_stream_owner.compare_exchange(old, me))
+		{
+			s_nb_stream_site = static_cast<u32>(site);
+			s_nb_stream_owner_site.release(static_cast<u32>(site));
+			break;
+		}
+
+		if (::is_stopped(ppu.state))
+		{
+			// Emulation is stopping: the thread exits at its next check, nothing more is drawn
+			return;
+		}
+
+		if (spins < 64)
+		{
+			utils::pause();
+			continue;
+		}
+
+		const u64 now = get_system_time();
+
+		if (Emu.IsPaused())
+		{
+			// The owner is paused too; wait out the pause without counting it
+			wait_start = now;
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			continue;
+		}
+
+		if (!wait_start)
+		{
+			wait_start = now;
+		}
+		else if (now - wait_start >= 200'000)
+		{
+			// An emitter owns the pointer for microseconds. This long means the owner left it
+			// behind without a release (it may now be waiting on this thread): take it over
+			// rather than freeze, and name the load the owner took it at.
+			if (s_nb_stream_owner.compare_exchange(old, me))
+			{
+				static atomic_t<u32> s_logged{0};
+
+				if (s_logged++ < 50)
+				{
+					ppu_log.error("Naughty Bear: took the command stream's write pointer from thread 0x%x after %u ms (it was taken at 0x%x)", old, (now - wait_start) / 1000, s_nb_stream_owner_site.load());
+				}
+
+				s_nb_stream_site = static_cast<u32>(site);
+				s_nb_stream_owner_site.release(static_cast<u32>(site));
+				break;
+			}
+
+			continue;
+		}
+
+		// Nap through LV2 rather than spin: the owner may have been preempted by the LV2
+		// scheduler, and a spinning thread would keep the slot it needs to finish.
+		sys_timer_usleep(ppu, 30);
+
+		if (ppu.test_stopped())
+		{
+			return;
+		}
+	}
+
+	if (wait_start) [[unlikely]]
+	{
+		if (const u64 n = ++s_nb_stream_waits; n == 1 || n % 10000 == 0)
+		{
+			ppu_log.notice("Naughty Bear: an emitter waited for another thread's command %u time(s)", n);
+		}
+	}
+}
+
+// The frame end's swap exchanges the two buffers' contexts and resets the new current one, which
+// can reallocate it through the game's allocator and so make syscalls: it keeps the pointer
+// through them (ppu_nb_stream_unlock_at_syscall), or an emitter could slip in mid-reset.
+static void ppu_nb_stream_lock_swap(ppu_thread& ppu, u64 site)
+{
+	ppu_nb_stream_lock(ppu, site, s_nb_stream_ptr);
+
+	if (s_nb_stream_owner.load() == ppu.id)
+	{
+		s_nb_stream_swap = true;
+	}
+}
+
+static void ppu_nb_stream_unlock(ppu_thread& ppu, u64 ea)
+{
+	if (static_cast<u32>(ea) != s_nb_stream_ptr || s_nb_stream_owner.load() != ppu.id)
+	{
+		return;
+	}
+
+	s_nb_stream_owner.release(0);
+}
+
+static void ppu_nb_stream_unlock_all(ppu_thread& ppu)
+{
+	if (s_nb_stream_owner.load() != ppu.id)
+	{
+		return;
+	}
+
+	s_nb_stream_swap = false;
+	s_nb_stream_owner.release(0);
+}
+
+// From ppu_execute_syscall: no emitter makes a syscall while it owns the pointer, so if this
+// thread still owns it outside the swap, the static pass missed a release. Let it go rather than
+// block the others, and name the load that took it.
+void ppu_nb_stream_unlock_at_syscall(ppu_thread& ppu)
+{
+	if (s_nb_stream_owner.load() == ppu.id && !s_nb_stream_swap) [[unlikely]]
+	{
+		static atomic_t<u32> s_logged{0};
+
+		if (s_logged++ < 50)
+		{
+			ppu_log.warning("Naughty Bear: the command stream's write pointer, taken at 0x%x, was still owned at a syscall (cia 0x%x)", s_nb_stream_site, ppu.cia);
+		}
+
+		ppu_nb_stream_unlock_all(ppu);
+	}
+}
+
 static void ppu_check(ppu_thread& ppu, u64 addr)
 {
 	ppu.cia = ::narrow<u32>(addr);
@@ -4127,6 +4348,10 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 	{
 		if (ppu.use_full_rdata) [[unlikely]]
 		{
+#if defined(__APPLE__) || defined(__ANDROID__)
+			// Fault before rsrv_unique_lock, as the fault can wait on RSX; fetch_op and cmp_rdata re-check after.
+			data += 0;
+#endif
 			auto [_oldd, _ok] = res.fetch_op([&](u64& r)
 			{
 				if ((r & -128) != rtime || (r & 127))
@@ -4150,7 +4375,9 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 			// Cache line data
 			//auto& cline_data = vm::_ref<spu_rdata_t>(addr);
 
+#if !defined(__APPLE__) && !defined(__ANDROID__)
 			data += 0;
+#endif
 			auto range_lock = vm::alloc_range_lock();
 			bool success = false;
 			{
@@ -4382,7 +4609,7 @@ struct jit_core_allocator
 	// Initialize global semaphore with the max number of threads
 	::semaphore<0x7fff> sem{std::max<s16>(thread_count, 1)};
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__APPLE__)
 	// Held around a single module's compilation when memory is short, so that workers fall
 	// back to one at a time instead of all of them holding an LLVM context at once.
 	//
@@ -4459,6 +4686,59 @@ struct jit_core_allocator
 	}
 #endif
 
+#ifdef __APPLE__
+	// As many modules compile at once as fit in what jetsam allows, with a reserve kept spare.
+	// With the resolver parts alone any other part costs about 150 MiB, so a 4 GB device can run two.
+	const u64 compile_reserve = (utils::low_memory_device() ? 768ull : 1024ull) << 20;
+	const u64 compile_size = (utils::low_memory_device() ? 200ull : 450ull) << 20;
+
+	atomic_t<u32> logged_allowed{0};
+
+	u32 allowed_compiles(u64 avail) const
+	{
+		const u32 most = std::max<s16>(thread_count, 1);
+
+		if (!avail)
+		{
+			return most; // No reading (macOS): no brake
+		}
+
+		const u64 room = avail > compile_reserve ? avail - compile_reserve : 0;
+		return static_cast<u32>(std::clamp<u64>(room / compile_size, 1, most));
+	}
+
+	// Gives up (false) after ~10 minutes; with 60 s every waiting worker gave up and started at once.
+	bool take_compile_slot()
+	{
+		for (u32 i = 0; i < 6000 && !Emu.IsStopped(); i++)
+		{
+			const u64 avail = utils::get_avail_memory();
+			const u32 allowed = allowed_compiles(avail);
+
+			if (logged_allowed.exchange(allowed) != allowed)
+			{
+				ppu_log.notice("LLVM: %u MB available, compiling up to %u modules at once", avail >> 20, allowed);
+			}
+
+			// A module compiling alone holds the claim; nothing starts beside it.
+			if (!low_memory_claim && compiling.fetch_op([&](u32& c) { return c < allowed ? (c++, true) : false; }).second)
+			{
+				// The claim was taken between the check and the count: give the slot back and wait.
+				if (!low_memory_claim)
+				{
+					return true;
+				}
+
+				compiling--;
+			}
+
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
+
+		return false;
+	}
+
+#endif
 	static s16 limit()
 	{
 		const s32 by_cores = std::min<s32>(0x7fff, utils::get_thread_count());
@@ -4907,7 +5187,12 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 			}
 
 			// Check ELF filename
+#ifdef __APPLE__
+			// Other executables compile when the game starts them, so a boot does not wait for ones it may never run.
+			if ((upper.ends_with(".ELF") || upper.ends_with(".SELF")) && Emu.GetBoot() != dir_queue[i] + entry.name && Emu.GetBootMode() == boot_mode::cache_builder)
+#else
 			if ((upper.ends_with(".ELF") || upper.ends_with(".SELF")) && Emu.GetBoot() != dir_queue[i] + entry.name)
+#endif
 			{
 				// Get full path
 				file_queue.emplace_back(dir_queue[i] + entry.name, 0, entry.size);
@@ -5057,7 +5342,7 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 							// Try to read from that address
 							if (const u128 klic_value = read_from_ptr_unsafe<u128>(klic_ptr))
 							{
-								if (!std::count_if(decrypt_klics.begin(), decrypt_klics.end(), FN(std::memcmp(&x, &klic_value, 16) == 0)))
+								if (std::ranges::none_of(decrypt_klics, FN(std::memcmp(&x, &klic_value, 16) == 0)))
 								{
 									decrypt_klics.emplace_back(klic_value);
 								}
@@ -5397,7 +5682,11 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 					_main.name = ' '; // Make ppu_finalize work
 					Emu.ConfigurePPUCache();
 					ppu_initialize(_main, false, file_size);
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+					// JIT pool 2 is not reset before the game runs, so another executable's SPU programs would only take its room.
+#else
 					spu_cache::initialize(false);
+#endif
 					ppu_finalize(_main, true);
 					_main = {};
 					g_fxo->get<spu_cache>() = std::move(current_cache);
@@ -5885,6 +6174,10 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			{ "__error", reinterpret_cast<u64>(&ppu_error) },
 			{ "__check", reinterpret_cast<u64>(&ppu_check) },
 			{ "__kz3_desc_clear", reinterpret_cast<u64>(&ppu_kz3_desc_clear) },
+			{ "__nb_stream_lock", reinterpret_cast<u64>(&ppu_nb_stream_lock) },
+			{ "__nb_stream_lock_swap", reinterpret_cast<u64>(&ppu_nb_stream_lock_swap) },
+			{ "__nb_stream_unlock", reinterpret_cast<u64>(&ppu_nb_stream_unlock) },
+			{ "__nb_stream_unlock_all", reinterpret_cast<u64>(&ppu_nb_stream_unlock_all) },
 			{ "__trace", reinterpret_cast<u64>(&ppu_trace) },
 			{ "__syscall", reinterpret_cast<u64>(ppu_execute_syscall) },
 			{ "__get_tb", reinterpret_cast<u64>(get_timebased_time) },
@@ -6068,6 +6361,13 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 
 		return static_cast<u32>(std::clamp<u64>(by_memory, 8, 100));
 	}();
+#elif defined(__APPLE__) && defined(ARCH_ARM64)
+	// Each jit_compiler's code lives in one pool-3 unit of MemoryManager1::c_max_size (JITLLVM.cpp).
+	// At 100 modules a large title overflowed the unit and allocate() aborted; at 50 the largest
+	// unit seen is about 38 MiB. Change this and c_max_size together.
+	// A 4 GB device takes 16: each group's symbol resolver declares every function in the group, and compiling it is
+	// the highest memory point of a first boot.
+	const u32 c_modules_per_jit = utils::low_memory_device() ? 16 : 50;
 #else
 	constexpr u32 c_modules_per_jit = 100;
 #endif
@@ -6289,7 +6589,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 #endif
 		}, runtime.get(), true);
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 		// Restore write-protection state (modified by build_function_asm)
 		pthread_jit_write_protect_np(false);
 #endif
@@ -6406,7 +6706,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 					continue;
 				}
 
-				if (std::count(part.excluded_funcs.begin(), part.excluded_funcs.end(), func.addr))
+				if (std::ranges::contains(part.excluded_funcs, func.addr))
 				{
 					continue;
 				}
@@ -6575,6 +6875,11 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				arm64_codegen_v10,
 				arm64_codegen_v11,
 				arm64_codegen_v12,
+#ifdef __APPLE__
+				arm64_codegen_v13,
+				arm64_codegen_v14,
+				arm64_llvm_early_cse,
+#endif
 
 				__bitset_enum_max
 			};
@@ -6595,7 +6900,16 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			// Add a new value (arm64_codegen_v3, ...) and set that instead whenever ARM64 PPU
 			// codegen changes. Never re-toggle an old one -- that would collide with hashes already
 			// on disk from an earlier build.
+#ifdef __APPLE__
+			// The Large code model and dso_local symbols (JITLLVM.cpp) change every object.
+			settings += ppu_settings::arm64_codegen_v14;
+
+			// Its own bit, so objects built with and without EarlyCSE never share a file.
+			if (g_cfg.core.ppu_llvm_early_cse)
+				settings += ppu_settings::arm64_llvm_early_cse;
+#else
 			settings += ppu_settings::arm64_codegen_v12;
+#endif
 #endif
 			if (g_cfg.core.use_accurate_dfma)
 				settings += ppu_settings::accurate_dfma;
@@ -6625,6 +6939,13 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())
 		{
 			break;
+		}
+
+		// Naughty Bear: the parts that hold the command stream's emitters carry the write pointer
+		// lock (ppu_nb_stream_lock), so they get their own object name and recompile once.
+		if (!reloc && ppu_nb_stream_lock_enabled() && ppu_nb_stream_lock_part(part.local_bounds.first, part.local_bounds.second) && obj_name.ends_with(".obj"))
+		{
+			obj_name.insert(obj_name.size() - 4, "-nbsl2");
 		}
 
 		module_counter++;
@@ -6659,6 +6980,10 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				{
 					if (is_being_used_in_emulation)
 					{
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+						// A low-memory device lets the object go and the link reads it from disk again.
+						if (!utils::low_memory_device())
+#endif
 						entry.object = std::move(object);
 					}
 					else
@@ -6800,7 +7125,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				// Set low priority
 				thread_ctrl::scoped_priority low_prio(-1);
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 				pthread_jit_write_protect_np(false);
 #endif
 				// One attempt at a module, on a fresh JIT so a failed attempt cannot poison the next.
@@ -6864,7 +7189,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 					bool out_of_memory = false;
 
 					{
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__APPLE__)
 						// Compile alone while memory is short. Checked per module rather
 						// than once at startup, because that is exactly the reading that
 						// goes stale: workers are sized before the game has loaded.
@@ -6913,8 +7238,26 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 							}
 						};
 
+#ifdef __APPLE__
+						// iOS uses the graduated slots below instead of going alone below 2 GiB.
+						// A part with the symbol resolver declares every function in its JIT group, about
+						// 1 GiB on a large title against tens of MiB for any other part, so it goes alone.
+						const bool resolver = part.jit_bounds && utils::get_avail_memory();
+						const bool alone = allocator.out_of_memory_seen || resolver;
+
+						if (alone)
+						{
+							ppu_log.notice("LLVM: Low memory (%u MB available), compiling %s alone", utils::get_avail_memory() >> 20, obj_name);
+
+							// The resolver parts compile first and queue for the claim one after another.
+							if (resolver)
+							{
+								take_claim(6000);
+							}
+#else
 						if (jit_core_allocator::memory_is_tight() || allocator.out_of_memory_seen)
 						{
+#endif
 							// ~60s normally. After running out of memory the holder may be
 							// compiling a module that takes minutes on its own, so ~10 minutes.
 							take_claim(allocator.out_of_memory_seen ? 6000 : 600);
@@ -6924,6 +7267,22 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 							// the wait watches memory it is not allowed to influence.
 							jit_core_allocator::wait_for_memory();
 						}
+#ifdef __APPLE__
+
+						// Modules that took a slot before the claim finish first, bounded at ~10 minutes.
+						for (u32 i = 0; alone && i < 6000 && allocator.compiling && !Emu.IsStopped(); i++)
+						{
+							std::this_thread::sleep_for(std::chrono::milliseconds(100));
+						}
+
+						const bool slot_taken = !alone && allocator.take_compile_slot();
+
+						// Below 1 GiB only one slot is allowed, so this waits with nothing else running.
+						if (!alone)
+						{
+							jit_core_allocator::wait_for_memory();
+						}
+#endif
 
 						// Counted from here, not while waiting above, so a worker queued for the
 						// claim is never mistaken for one holding compiler memory.
@@ -6931,17 +7290,32 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 						{
 							atomic_t<u32>& count;
 
+#ifdef __APPLE__
+							compiling_guard_t(atomic_t<u32>& c, bool counted_already)
+								: count(c)
+							{
+								if (!counted_already)
+								{
+									count++;
+								}
+							}
+#else
 							explicit compiling_guard_t(atomic_t<u32>& c)
 								: count(c)
 							{
 								count++;
 							}
+#endif
 
 							~compiling_guard_t()
 							{
 								count--;
 							}
+#ifdef __APPLE__
+						} counted(allocator.compiling, slot_taken);
+#else
 						} counted(allocator.compiling);
+#endif
 #endif
 
 						compiled_this_module = compile_module(part, obj_name, out_of_memory);
@@ -6991,7 +7365,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 						}
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__APPLE__)
 						// Out of memory: one more attempt, alone.
 						//
 						// The module is rarely too big on its own; what failed was the sum of the
@@ -7159,7 +7533,23 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 
 	usz failed_module_count = 0;
 	{
-		if (!is_being_used_in_emulation || (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped()))
+		// Closing the game must stop this too. On Android the PPU thread's exit flag can lag behind
+		// Emu's stop, so linking went on after the player had left: it loaded modules whose compile
+		// the stop had cut short, and one of them ended the app in the library seconds later
+		// (Oblivion, first boot on a new LLVM).
+		const auto link_cancelled = [&]()
+		{
+			if (!cpu)
+			{
+				return Emu.IsStopped();
+			}
+
+			// Not IsStopped(): that counts loading as stopped too
+			const system_state st = Emu.GetStatus(false);
+			return cpu->state.all_of(cpu_flag::exit) || st == system_state::stopping || st == system_state::stopped;
+		};
+
+		if (!is_being_used_in_emulation || link_cancelled())
 		{
 			return compiled_new;
 		}
@@ -7180,7 +7570,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		{
 			mod_index++;
 
-			if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())
+			if (link_cancelled())
 			{
 				break;
 			}
@@ -7296,7 +7686,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	}
 
 	// Jit can be null if the loop doesn't ever enter.
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 	pthread_jit_write_protect_np(false);
 #endif
 	// Try to patch all single and unregistered BLRs with the same function (TODO: Maybe generalize it into PIC code detection and patching)
@@ -7326,7 +7716,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	{
 		usz index = umax;
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 		named_thread sym_worker("PPU Symbol Resolver", [&]()
 		{
 			// jit_compiler::get() may write to executable memory (relocations)
@@ -7367,7 +7757,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 
 			ppu_log.notice("Executing %u symbol resolvers", jit_mod.symbol_resolvers.size());
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 			// Virtual memory mapped by MAP_JIT cannot be executed until pthread_jit_write_protect_np(true)
 			pthread_jit_write_protect_np(true);
 #endif
@@ -7391,7 +7781,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				ppu_log.notice("Executed symbol resolver #%u", index);
 			}
 
-#ifndef __APPLE__
+#if !defined(__APPLE__) || TARGET_OS_IPHONE || defined(ARCH_ARM64)
 		}
 #else
 		});
@@ -7483,7 +7873,7 @@ static bool ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 	{
 		if (func.size)
 		{
-			if (std::count(module_part.excluded_funcs.begin(), module_part.excluded_funcs.end(), func.addr))
+			if (std::ranges::contains(module_part.excluded_funcs, func.addr))
 			{
 				continue;
 			}
@@ -7543,7 +7933,7 @@ static bool ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 
 			if (mod_func.size)
 			{
-				if (std::count(module_part.excluded_funcs.begin(), module_part.excluded_funcs.end(), mod_func.addr))
+				if (std::ranges::contains(module_part.excluded_funcs, mod_func.addr))
 				{
 					continue;
 				}
@@ -7559,6 +7949,9 @@ static bool ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 #ifdef ARCH_X64 // TODO
 					// Run optimization passes
 					fpm.run(*func, fam);
+#elif defined(__APPLE__)
+					if (g_cfg.core.ppu_llvm_early_cse)
+						fpm.run(*func, fam);
 #endif // ARCH_X64
 				}
 				else
@@ -7577,6 +7970,9 @@ static bool ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 #ifdef ARCH_X64 // TODO
 				// Run optimization passes
 				fpm.run(*func, fam);
+#elif defined(__APPLE__)
+				if (g_cfg.core.ppu_llvm_early_cse)
+					fpm.run(*func, fam);
 #endif // ARCH_X64
 			}
 			else

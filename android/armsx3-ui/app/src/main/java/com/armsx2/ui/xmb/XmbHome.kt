@@ -49,9 +49,9 @@ import java.io.File
  * XMB mode's home: the app laid out as the console's XMB, with the boot animation when it comes up.
  *
  * The columns are the console's, left to right, with its words and icons from the firmware: Users,
- * Settings, Photo, Music, Game and Network. ARMSX3 stands where PlayStation Network was, with
- * ARMSX3's mark for the console's blue logo, and RPCN where Friends was. Video and TV/Video
- * Services have nothing of ARMSX3's to show and are left out.
+ * Settings, Photo, Music, Video, Game and Network. ARMSX3 stands where PlayStation Network was, with
+ * ARMSX3's mark for the console's blue logo, and RPCN where Friends was. TV/Video Services has
+ * nothing of ARMSX3's to show and is left out.
  */
 object XmbHomeState {
     private const val ColumnKey = "xmb.home.column"
@@ -162,11 +162,15 @@ private fun xmbHomeColumns(
         key = "settings",
         title = fw("xmb_ingame", "msg_setting", "xmb.cat.settings"),
         icon = XmbIcon("xmb_ingame", "tex_sysconf", "⚙"),
-        items = xmbSettingsItems(scope = com.armsx2.config.SettingsScope.Global, serial = null),
+        items = xmbSettingsItems(controller, scope = com.armsx2.config.SettingsScope.Global, serial = null),
     )
 
     val photo = xmbPhotoColumn(controller)
-    val music = xmbMusicColumn(controller)
+    // Music and Video read their folders again each time they come into view.
+    val musicShown by remember(controller) { derivedStateOf { controller.currentColumn()?.key == "music" } }
+    val videoShown by remember(controller) { derivedStateOf { controller.currentColumn()?.key == "video" } }
+    val music = xmbMusicColumn(controller, shown = musicShown)
+    val video = xmbVideoColumn(controller, shown = videoShown)
 
     val utilities = listOf(
         // The PKG/Data Manager as XMB lists: packages and licences from storage, game updates and DLC.
@@ -188,7 +192,8 @@ private fun xmbHomeColumns(
     // so the column is not rebuilt (and every icon looked up again) for each game as it lands.
     val media by produceState<Map<String, GameMedia>>(emptyMap(), state.visibleGames) {
         val games = state.visibleGames
-        fun of(game: GameInfo, dir: File?) = GameMedia(dir, XmbMedia.icon0(game, dir))
+        // The picture on disk only; a game without one shows its cover, from the Cover Source as it is now.
+        fun of(game: GameInfo, dir: File?) = GameMedia(dir, XmbMedia.icon0File(game, dir))
         value = withContext(Dispatchers.IO) { games.associate { it.uri.toString() to of(it, XmbMedia.dirOf(context, it, extract = false)) } }
         var found = value
         var shown = android.os.SystemClock.uptimeMillis()
@@ -210,7 +215,7 @@ private fun xmbHomeColumns(
     // A game's own settings as the Settings column has them, from its options or with Square, and
     // composed only once one is asked for.
     var settingsGame by remember { mutableStateOf<GameInfo?>(null) }
-    val gameSettings = settingsGame?.let { g -> xmbSettingsItems(com.armsx2.config.SettingsScope.Game, g.serial, game = g) }
+    val gameSettings = settingsGame?.let { g -> xmbSettingsItems(controller, com.armsx2.config.SettingsScope.Game, g.serial, game = g) }
     val gameSettingsList = remember { mutableStateOf<List<XmbNode>>(emptyList()) }
     androidx.compose.runtime.SideEffect { gameSettingsList.value = gameSettings.orEmpty() }
     val settingsIcon = XmbIcon("explore_category_sysconf", "tex_sett", "\u2699")
@@ -270,8 +275,10 @@ private fun xmbHomeColumns(
         )
     }
 
-    // Built again only when the games, their media or the words change, not on every redraw.
-    val games = remember(state.visibleGames, media, forceEn, lastPlayed) {
+    // Built again only when the games, their media, the words or the Cover Source change, not on
+    // every redraw.
+    val coverSource = com.armsx2.CoverSource.custom.value
+    val games = remember(state.visibleGames, media, forceEn, lastPlayed, coverSource) {
         state.visibleGames.map { game ->
         val found = media[game.uri.toString()]
         val dir = found?.dir
@@ -340,7 +347,7 @@ private fun xmbHomeColumns(
     }
     val rpcn = xmbRpcnColumn(controller, rpcnShown, inGame = false)
 
-    return listOf(users, settings, photo, music, tools, game, network, armsx3, rpcn)
+    return listOf(users, settings, photo, music, video, tools, game, network, armsx3, rpcn)
 }
 
 /** The console's date and time for "last played": the locale's day, month and year, and the time. */
@@ -367,7 +374,7 @@ internal fun xmbPhotoColumn(controller: XmbController): XmbColumn {
     val taken = remember(locale) { lastPlayedFormat(context, locale) }
     val screenshots = str("xmb.photo.screenshots")
     val count = str("xmb.photo.count")
-    val folderIcon = XmbIcon("explore_category_photo", "photo_tex_folder", "🖼")
+    val folderIcon = XmbIcon("explore_category_photo", "photo_tex_album_default", "🖼")
     val listIcon = XmbIcon("explore_category_photo", "tex_playlist", "🖼")
     val addToList = str("xmb.playlist.add")
     val removeFromList = str("xmb.playlist.remove")

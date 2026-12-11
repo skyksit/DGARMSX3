@@ -13,6 +13,9 @@
 #include <cstring>
 #include <cerrno>
 #include "Utilities/JIT.h"
+#ifdef __APPLE__
+#include "ios_jit_dual_map.h"
+#endif
 #include <cfenv>
 #include <charconv>
 
@@ -50,6 +53,9 @@ DYNAMIC_IMPORT_RENAME("Kernel32.dll", SetThreadDescriptionImport, "SetThreadDesc
 #define __USE_GNU
 #include <mach/thread_act.h>
 #include <mach/thread_policy.h>
+// vm_region_64 is declared here; the iOS SDK refuses mach/mach_vm.h.
+#include <mach/mach.h>
+#include <TargetConditionals.h>
 #endif
 #if defined(__DragonFly__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 #include <pthread_np.h>
@@ -141,12 +147,28 @@ enum cpu_threads_emulation_info_dump_t : u32 {};
 
 std::string dump_useful_thread_info()
 {
+#ifdef __APPLE__
+	// A fault inside the dump re-enters here from the signal handler and would fault forever.
+	thread_local bool s_tls_dumping = false;
+
+	if (s_tls_dumping)
+	{
+		return "Thread dump skipped: the dump itself faulted on this thread.";
+	}
+
+	s_tls_dumping = true;
+#endif
+
 	std::string result;
 
 	if (auto cpu = get_current_cpu_thread())
 	{
 		fmt::append(result, "%s", cpu_threads_emulation_info_dump_t{cpu->id});
 	}
+
+#ifdef __APPLE__
+	s_tls_dumping = false;
+#endif
 
 	return result;
 }
@@ -1320,7 +1342,12 @@ a64_mem_info_t decode_a64_mem_inst(u32 inst)
 	// V[26]
 	// opc[23:22]
 	// class bits[29:24] = 111001
+#ifdef __APPLE__
+	// Also register offset: bits[29:24] = 111000, bit 21 and option<1> set, bits[11:10] = 10.
+	if ((inst & 0x3B000000) == 0x39000000 || (inst & 0x3B204C00) == 0x38204800)
+#else
 	if ((inst & 0x3B000000) == 0x39000000)
+#endif
 	{
 		const u32 size = (inst >> 30) & 3;
 		const u32 opc  = (inst >> 22) & 3;
@@ -1395,7 +1422,12 @@ a64_mem_info_t decode_a64_mem_inst(u32 inst)
 	// size and opc mean the same in both, and the address comes from the fault, not the instruction.
 	// LLVM emits this form for a RawSPU register write: WET (BLUS30403) stores SPU_NPC with
 	// str w12, [x22, x11] right after creating its raw SPU, and died there undecoded.
+#ifdef __APPLE__
+	// The branch above already decodes the register-offset forms and checks option<1>.
+	if ((inst & 0x3B200C00u) == 0x38000000u)
+#else
 	if ((inst & 0x3B200C00u) == 0x38000000u || (inst & 0x3B200C00u) == 0x38200800u)
+#endif
 	{
 		const u32 size = (inst >> 30) & 3;
 		const u32 opc  = (inst >> 22) & 3;
@@ -1614,6 +1646,10 @@ static void dump_guest_code_at_fault(cpu_thread* cpu, u32 fault_addr, bool is_wr
 	// ARMSX3_DISASM_DEPTH=N disassembles the target of every bl found in a window, N levels
 	// deep, deduplicated and capped. Default 0 is the old behaviour.
 	u32 follow_depth = 0;
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+	// A phone gets no environment, so follow one level by default there.
+	follow_depth = 1;
+#endif
 
 	if (const char* depth_env = std::getenv("ARMSX3_DISASM_DEPTH"))
 	{
@@ -1622,6 +1658,28 @@ static void dump_guest_code_at_fault(cpu_thread* cpu, u32 fault_addr, bool is_wr
 
 	std::vector<u32> seen;
 	std::vector<std::pair<u32, u32>> pending;
+
+#ifdef __APPLE__
+	// The target of the relative bl at `at`, or 0 when the word there is not one.
+	const auto bl_target = [](u32 at) -> u32
+	{
+		const u32 op = vm::read32(at);
+
+		if ((op & 0xfc000003) != 0x48000001)
+		{
+			return 0;
+		}
+
+		s32 disp = static_cast<s32>(op & 0x03fffffc);
+
+		if (disp & 0x02000000)
+		{
+			disp -= 0x04000000;
+		}
+
+		return at + static_cast<u32>(disp);
+	};
+#endif
 
 	const auto window = [&](const char* what, u32 pc, u32 back, u32 span, u32 depth = 0)
 	{
@@ -1716,6 +1774,12 @@ static void dump_guest_code_at_fault(cpu_thread* cpu, u32 fault_addr, bool is_wr
 				continue;
 			}
 
+#ifdef __APPLE__
+			if (const u32 target = bl_target(at))
+			{
+				pending.emplace_back(target, depth + 1);
+			}
+#else
 			// bl: primary opcode 18, AA clear, LK set. Relative, so the target is computed
 			// from the instruction's own address.
 			const u32 op = vm::read32(at);
@@ -1733,10 +1797,34 @@ static void dump_guest_code_at_fault(cpu_thread* cpu, u32 fault_addr, bool is_wr
 			}
 
 			pending.emplace_back(at + static_cast<u32>(disp), depth + 1);
+#endif
 		}
 	};
 
 	window("Code at the faulting pc", static_cast<ppu_thread*>(cpu)->cia, 0x100, 0x40);
+
+#ifdef __APPLE__
+	// Under PPU LLVM a direct bl leaves cia behind, so the fault can sit in the callee of the bl at LR - 4.
+	const u64 lr = static_cast<ppu_thread*>(cpu)->lr;
+
+	if (lr >= 4 && lr <= u32{umax} && lr % 4 == 0 && vm::check_addr(static_cast<u32>(lr - 4), vm::page_executable))
+	{
+		const u32 call = static_cast<u32>(lr - 4);
+		const u32 cia = static_cast<ppu_thread*>(cpu)->cia;
+
+		// The faulting-pc window covers [cia - 0x100, cia + 0x40]; inside it, the call is already shown.
+		if (u64{call} + 0x100 < cia || u64{call} > u64{cia} + 0x40)
+		{
+			window("Code at the link register's call", call, 0x60, 0x10);
+		}
+
+		if (const u32 target = bl_target(call); target && vm::check_addr(target, vm::page_executable))
+		{
+			seen.push_back(target);
+			window("Code at the link register's call target", target, 0, 0x100, 1);
+		}
+	}
+#endif
 
 	u32 shown = 0;
 
@@ -2063,6 +2151,100 @@ static void dump_guest_memory_at_registers(cpu_thread* cpu)
 	}
 }
 
+#ifdef __ANDROID__
+namespace
+{
+	// A fault on memory the guest map already allows is answered "retry" below: another thread was
+	// changing the page's protection and is expected to finish in a moment. A host protection that
+	// nothing owns any more never finishes. The RSX handler declines the address, the map says the
+	// access is fine, and the thread faults on the same instruction forever. Ratchet & Clank: Tools
+	// of Destruction (BCES00052, 83% resolution scale, 8 Gen 3) froze that way two minutes in: at
+	// Stop, rsx::thread had 84,071,963 faults, 83 of them taken by the RSX handler, about a million
+	// a second for the 87 s the picture stood still.
+	//
+	// So the retries are counted. Faults on one host page with no other fault in between, at least
+	// 4096 of them over at least 100 ms, set the page back to the protection the guest map gives
+	// it. A real hand-over takes microseconds. The report names the thread, the code that faulted
+	// and, on the RSX thread, the method it was running, so the owner of the protection can be found.
+	struct stuck_fault
+	{
+		u64 seq = 0; // g_tls_fault_all at the previous retry
+		u64 page = umax;
+		u64 count = 0;
+		std::chrono::steady_clock::time_point since{};
+	};
+
+	thread_local stuck_fault s_stuck_fault;
+	atomic_t<u32> s_stuck_fault_reports{0};
+
+	std::string describe_code_address(uptr addr)
+	{
+		Dl_info info{};
+
+		if (addr && dladdr(reinterpret_cast<const void*>(addr), &info) && info.dli_fbase)
+		{
+			const char* lib = info.dli_fname ? std::strrchr(info.dli_fname, '/') : nullptr;
+			lib = lib ? lib + 1 : (info.dli_fname ? info.dli_fname : "?");
+			return fmt::format("%s+0x%x", lib, addr - reinterpret_cast<uptr>(info.dli_fbase));
+		}
+
+		return fmt::format("0x%x", addr);
+	}
+
+	void release_stuck_fault(u32 addr, bool is_writing, bool rsx_asked, ucontext_t* context)
+	{
+		auto& s = s_stuck_fault;
+		const u64 page = utils::page_start(addr);
+
+		if (s.page != page || s.seq + 1 != g_tls_fault_all)
+		{
+			s.page = page;
+			s.count = 0;
+			s.since = std::chrono::steady_clock::now();
+		}
+
+		s.seq = g_tls_fault_all;
+
+		if (++s.count % 4096)
+		{
+			return;
+		}
+
+		const auto stuck_for = std::chrono::steady_clock::now() - s.since;
+
+		if (stuck_for < std::chrono::milliseconds(100))
+		{
+			return;
+		}
+
+		const bool writable = vm::check_addr(addr, vm::page_writable);
+		utils::memory_protect(vm::base(static_cast<u32>(page)), utils::get_page_size(), writable ? utils::protection::rw : utils::protection::ro);
+
+		if (s_stuck_fault_reports++ < 16)
+		{
+			std::string rsx_state;
+
+			if (const auto rsxthr = rsx::get_current_renderer(); rsxthr && rsxthr->is_current_thread() && rsxthr->fifo_ctrl)
+			{
+				rsx_state = fmt::format(" The RSX was running method 0x%x, FIFO at 0x%x.", rsxthr->fifo_ctrl->last_cmd(), rsxthr->fifo_ctrl->get_pos());
+			}
+
+			sig_log.error("Thread '%s' faulted %u times in a row %s 0x%x over %u ms, memory the guest map allows (%s). %s"
+				" Its host protection was set back to %s so the thread can go on. Code: %s, called from %s.%s",
+				thread_ctrl::get_name(), s.count, is_writing ? "writing" : "reading", addr,
+				static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(stuck_for).count()),
+				writable ? "read/write" : "read-only",
+				rsx_asked ? "The RSX did not claim it." : "The RSX was not asked.",
+				writable ? "read/write" : "read-only",
+				describe_code_address(static_cast<uptr>(RIP(context))), describe_code_address(static_cast<uptr>(GPR(context, 30))), rsx_state);
+		}
+
+		s.page = umax;
+		s.count = 0;
+	}
+}
+#endif
+
 bool handle_access_violation(u32 addr, bool is_writing, bool is_exec, ucontext_t* context) noexcept
 {
 	g_tls_fault_all++;
@@ -2099,7 +2281,10 @@ bool handle_access_violation(u32 addr, bool is_writing, bool is_exec, ucontext_t
 		}
 	} spu_protection{cpu};
 
-	if (!is_exec && addr < RAW_SPU_BASE_ADDR && vm::check_addr(addr) && rsx::g_access_violation_handler)
+	// Whether the RSX handler is asked about this fault (the stuck-fault report says so)
+	const bool rsx_asked = !is_exec && addr < RAW_SPU_BASE_ADDR && vm::check_addr(addr) && rsx::g_access_violation_handler;
+
+	if (rsx_asked)
 	{
 		bool state_changed = false;
 
@@ -2475,6 +2660,16 @@ bool handle_access_violation(u32 addr, bool is_writing, bool is_exec, ucontext_t
 
 	if (vm::check_addr(addr, required_page_perms))
 	{
+#if defined(__APPLE__) || defined(__ANDROID__)
+		// The RSX locked this host page; while stopping its handler may be gone, so unlock it here.
+		if (Emu.IsStopped())
+		{
+			utils::memory_protect(vm::base(utils::page_start(addr)), utils::get_page_size(), utils::protection::rw);
+		}
+#endif
+#ifdef __ANDROID__
+		release_stuck_fault(addr, is_writing, rsx_asked, context);
+#endif
 		return true;
 	}
 
@@ -2512,7 +2707,12 @@ bool handle_access_violation(u32 addr, bool is_writing, bool is_exec, ucontext_t
 		if (vm::writer_lock mlock; area->flags & vm::preallocated || vm::check_addr(addr, 0))
 		{
 			// For allocated memory with protection lower than required (such as protection::no or read-only while writing to it)
+#ifdef __APPLE__
+			// Host pages can be 16 KiB, so protect the whole host page rather than a 4 KiB slice of it.
+			utils::memory_protect(vm::base(utils::page_start(addr)), utils::get_page_size(), utils::protection::rw);
+#else
 			utils::memory_protect(vm::base(addr & -0x1000), 0x1000, utils::protection::rw);
+#endif
 			reprotected = true;
 		}
 
@@ -2892,6 +3092,31 @@ bool handle_access_violation(u32 addr, bool is_writing, bool is_exec, ucontext_t
 
 	if (Emu.IsStopped())
 	{
+#if defined(ARCH_ARM64) && defined(__ANDROID__)
+		// A PPU branch to an address that is not a multiple of 4 cannot be resumed. The JIT and the
+		// gateway find a branch target's code at twice its address in the executable table, eight
+		// bytes per instruction, so for such a target the read straddles two entries. Mapping the
+		// page below lets that read succeed, and it then returns half of one host pointer and half of
+		// the next, which the thread jumps to: the whole app dies on stopping a game that had only
+		// frozen. The Last of Us did exactly this (a branch to 0xffff on its loading screen, then
+		// SIGSEGV at 0x006ea33e01400000 when Close or Restart stopped it).
+		//
+		// Only JIT code and the gateway look entries up from a raw guest address; C++ always asks
+		// for an instruction's own, so an unaligned exec fault always comes from code with no host
+		// frames of its own. The thread leaves the way the far-jump stub does, through ppu_escape
+		// to the gateway's saved return, and its run loop sees cpu_flag::exit before dispatching
+		// again.
+		if (is_exec && (addr & 3) && context && cpu && cpu->get_class() == thread_class::ppu &&
+			g_cfg.core.ppu_decoder == ppu_decoder_type::llvm)
+		{
+			extern void (*const ppu_escape)(ppu_thread*);
+
+			GPR(context, 0) = reinterpret_cast<u64>(static_cast<ppu_thread*>(cpu));
+			RIP(context) = reinterpret_cast<u64>(ppu_escape);
+			return true;
+		}
+#endif
+
 		// Keep retrying until the page is mapped: the thread must be able to resume so it can observe cpu_flag::exit and terminate cleanly.
 		// Reporting the violation as unhandled here would escalate a guest crash into an unhandled host exception.
 		for (u32 try_count = 0; !hack_alloc(); try_count++)
@@ -3155,6 +3380,18 @@ static struct ::sigaction s_prev_fault_action[NSIG]{};
 // Everything else is somebody else's fault, in both senses.
 static bool is_emulator_fault(void* addr)
 {
+	// None is, until vm's reservations exist. This handler is installed by a static initializer
+	// (s_exception_handler_set below) and vm's bases are set by others, in vm.cpp, in no order the
+	// language promises. In between, g_base_addr and g_exec_addr are still null, so every address
+	// below 8GiB reads as guest memory and address 0 as offset 0 of the exec map, and ART's own
+	// suspend and null checks -- faults at address 0 on whichever managed thread is running -- were
+	// taken for ours and made fatal. Seen at launch on the test emulator: the main thread in
+	// Thread.join under MediaPlayer.prepare, while the core library was still loading.
+	if (!vm::g_base_addr || !vm::g_exec_addr)
+	{
+		return false;
+	}
+
 	const u64 exec64 = (reinterpret_cast<u64>(addr) - reinterpret_cast<u64>(vm::g_exec_addr)) / 2;
 	const u64 seg_off = (reinterpret_cast<u64>(addr) - reinterpret_cast<u64>(vm::g_exec_addr)) - vm::g_exec_addr_seg_offset;
 
@@ -3240,6 +3477,138 @@ static const char* bus_error_kind(int code) noexcept
 	default: return "unrecognised si_code";
 	}
 }
+
+#ifdef __APPLE__
+// Darwin raises SIGBUS for a protection fault, so recovery is decided from the emulator's page table, not the signal.
+enum class fault_class
+{
+	emulator_protection,
+	no_mapping,
+	not_produced,
+	unallocated_guest_page,
+	undetermined,
+};
+
+static fault_class classify_fault(int sig, const siginfo_t* info, bool is_writing) noexcept
+{
+	const std::pair<vm::addr_t, bool> located = vm::try_get_addr(info->si_addr);
+
+	if (located.second)
+	{
+		const std::pair<bool, u8> state = vm::get_addr_flags(located.first);
+		const u8 required = is_writing ? vm::page_writable : vm::page_readable;
+
+		if (state.first && (~state.second & required) != 0)
+		{
+			return fault_class::emulator_protection;
+		}
+
+		if (state.first && sig == SIGBUS)
+		{
+			return fault_class::not_produced;
+		}
+
+		if (!state.first)
+		{
+			return fault_class::unallocated_guest_page;
+		}
+	}
+
+	if (sig != SIGBUS)
+	{
+		return fault_class::no_mapping;
+	}
+
+	return fault_class::undetermined;
+}
+
+// The RSX can lock host pages without marking vm::g_pages, so ask the kernel what it allows.
+static constexpr u32 k_host_retry_bound = 16;
+static constexpr u64 k_host_retry_window_ns = 1'000'000;
+
+static thread_local struct
+{
+	vm_address_t addr;
+	u32 races;
+	u64 t_ns;
+	u64 rsx_handled;
+	kern_return_t kr;
+	vm_prot_t prot;
+	vm_prot_t max;
+} s_host_query{};
+
+static bool host_denies_write(const siginfo_t* info, bool is_writing) noexcept
+{
+	const vm_prot_t needed = is_writing ? VM_PROT_WRITE : VM_PROT_READ;
+
+	const vm_address_t fault_addr = reinterpret_cast<vm_address_t>(info->si_addr);
+
+	timespec now{};
+	clock_gettime(CLOCK_UPTIME_RAW, &now);
+	const u64 now_ns = static_cast<u64>(now.tv_sec) * 1'000'000'000ull + static_cast<u64>(now.tv_nsec);
+	// A fault the RSX handler claimed was lifted, so the next one on this address is a new lock, not a retry.
+	const bool same_burst = s_host_query.addr == fault_addr && now_ns - s_host_query.t_ns <= k_host_retry_window_ns
+		&& s_host_query.rsx_handled == g_tls_fault_rsx;
+	const u32 races = same_burst ? s_host_query.races : 0;
+	s_host_query = {fault_addr, 0, now_ns, g_tls_fault_rsx, KERN_FAILURE, VM_PROT_NONE, VM_PROT_NONE};
+
+	vm_address_t region_base = fault_addr;
+	vm_size_t region_size = 0;
+	vm_region_basic_info_data_64_t basic_info{};
+	mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+	mach_port_t object_name = MACH_PORT_NULL;
+
+	const kern_return_t kr = vm_region_64(mach_task_self(), &region_base, &region_size,
+		VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&basic_info), &info_count,
+		&object_name);
+
+	s_host_query.kr = kr;
+	s_host_query.prot = basic_info.protection;
+	s_host_query.max = basic_info.max_protection;
+
+	if (object_name != MACH_PORT_NULL)
+	{
+		mach_port_deallocate(mach_task_self(), object_name);
+	}
+
+	if (kr != KERN_SUCCESS)
+	{
+		return false;
+	}
+
+	// vm_region_64 returns the next region up when the address itself is unmapped.
+	if (fault_addr < region_base || (fault_addr - region_base) >= region_size)
+	{
+		return false;
+	}
+
+	// The host already allows the access, so another thread unprotected it after the fault.
+	if ((basic_info.protection & needed) != 0)
+	{
+		s_host_query.races = races + 1;
+		return s_host_query.races <= k_host_retry_bound;
+	}
+
+	s_host_query.races = races + 1;
+	return (basic_info.protection & needed) == 0
+		&& (basic_info.max_protection & needed) != 0
+		&& s_host_query.races <= k_host_retry_bound;
+}
+
+static bool fault_is_recoverable(fault_class fault) noexcept
+{
+	switch (fault)
+	{
+	case fault_class::emulator_protection: return true;
+	case fault_class::no_mapping: return true;
+	case fault_class::not_produced: return false;
+	case fault_class::unallocated_guest_page: return true;
+	case fault_class::undetermined: return false;
+	}
+
+	return false;
+}
+#endif
 
 static void signal_handler(int sig, siginfo_t* info, void* uct) noexcept
 {
@@ -3529,6 +3898,7 @@ static void signal_handler(int sig, siginfo_t* info, void* uct) noexcept
 	}
 #endif
 
+#ifndef __APPLE__
 
 	// SIGBUS arrives here too now (see the sigaction block below), and never takes a recovery
 	// path. The recovery below is for pages this process protected itself, and a write to an
@@ -3538,6 +3908,7 @@ static void signal_handler(int sig, siginfo_t* info, void* uct) noexcept
 	// those, so handling one and returning would re-execute the same instruction and fault again
 	// immediately: a livelock in place of a crash report.
 	const bool is_bus_error = sig == SIGBUS;
+#endif
 
 #if defined(ARCH_X64)
 #ifdef __APPLE__
@@ -3621,8 +3992,16 @@ static void signal_handler(int sig, siginfo_t* info, void* uct) noexcept
 	const u64 seg_off = (reinterpret_cast<u64>(info->si_addr) - reinterpret_cast<u64>(vm::g_exec_addr)) - vm::g_exec_addr_seg_offset;
 	const auto cause = is_executing ? "executing" : is_writing ? "writing" : "reading";
 
+#ifdef __APPLE__
+	const fault_class fault = classify_fault(sig, info, is_writing);
+
+	// A not_produced fault the host denies is an RSX lock that its own handler can lift.
+	const bool try_recovery = !is_executing && (fault_is_recoverable(fault)
+		|| (fault == fault_class::not_produced && host_denies_write(info, is_writing)));
+#else
 	// Gated on more than "not an instruction fetch" now: see is_bus_error above.
 	const bool try_recovery = !is_executing && !is_bus_error;
+#endif
 
 	if (auto [addr, ok] = vm::try_get_addr(info->si_addr); ok && try_recovery)
 	{
@@ -3742,7 +4121,9 @@ static void signal_handler(int sig, siginfo_t* info, void* uct) noexcept
 
 	append_thread_name(msg);
 
-#ifdef __APPLE__
+// The dual JIT mapping never makes a page writable and executable at once, so Apple ARM64 has
+// no W^X toggle fault to recover, and iOS has no pthread_jit_write_protect_np.
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 	thread_local bool s_tls_is_attempting_recovery = false;
 	thread_local bool s_tls_last_cause_is_executing = false;
 
@@ -3770,6 +4151,23 @@ static void signal_handler(int sig, siginfo_t* info, void* uct) noexcept
 			logs::listener::sync_all();
 			return;
 		}
+	}
+#endif
+
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+	// A store to the r-x execute view or a call through the rw alias faults at an address that
+	// names neither view, so say which view the faulting address and the pc are in.
+	fmt::append(msg, "JIT dual map: si_addr view %s, pc view %s, code_rw_offset 0x%llx.\n",
+		utils::jit_view_name(utils::jit_view_of(info->si_addr)),
+		utils::jit_view_name(utils::jit_view_of(
+			reinterpret_cast<const void*>(static_cast<uptr>(RIP(context))))),
+		static_cast<unsigned long long>(utils::g_code_rw_offset));
+
+	// What host_denies_write() last saw here; races above the bound means the retry gave up.
+	if (s_host_query.addr == reinterpret_cast<vm_address_t>(info->si_addr))
+	{
+		fmt::append(msg, "Host at query: kr=%d prot=%d max=%d races=%u.\n",
+			s_host_query.kr, s_host_query.prot, s_host_query.max, s_host_query.races);
 	}
 #endif
 
@@ -3940,9 +4338,14 @@ void thread_base::start()
 	pthread_attr_init(&attrs);
 	pthread_attr_setstacksize(&attrs, 0x800000);
 	
+#if TARGET_OS_IPHONE
+	// A real-time policy puts every emulator thread above the main thread and iOS kills the app.
+	pthread_attr_set_qos_class_np(&attrs, QOS_CLASS_USER_INITIATED, 0);
+#else
 	pthread_attr_set_qos_class_np(&attrs, QOS_CLASS_USER_INTERACTIVE, 0);
 	pthread_attr_setschedpolicy(&attrs, SCHED_RR);
 	pthread_attr_setschedparam(&attrs, &sp);
+#endif
 	ensure(pthread_create(&thread_id, &attrs, entry_point, this) == 0);
 #else
 	pthread_t thread_id{};
@@ -4515,8 +4918,10 @@ bool thread_base::join(bool dtor) const
 void thread_base::notify()
 {
 	// Set notification
-	m_sync |= 4;
-	m_sync.notify_all();
+	if (~m_sync.fetch_or(4) & 4)
+	{
+		m_sync.notify_all();
+	}
 }
 
 u64 thread_base::get_native_id() const
@@ -4668,11 +5073,13 @@ void thread_ctrl::set_name(std::string name)
 	}
 #endif
 
+#ifndef __APPLE__
 	if (const std::string info = dump_useful_thread_info(); !info.empty())
 	{
 		sys_log.notice("\n%s", info);
 	}
 
+#endif
 	std::string reason_buf;
 
 	if (auto ppu = cpu_thread::get_current<ppu_thread>())
@@ -4701,6 +5108,15 @@ void thread_ctrl::set_name(std::string name)
 	sig_log.fatal("Thread terminated due to fatal error: %s", reason);
 
 	logs::listener::sync_all();
+
+#ifdef __APPLE__
+	// Log the reason first: a fault inside the dump never returns here.
+	if (const std::string info = dump_useful_thread_info(); !info.empty())
+	{
+		sys_log.notice("\n%s", info);
+		logs::listener::sync_all();
+	}
+#endif
 
 	if (IsDebuggerPresent())
 	{
@@ -4926,6 +5342,10 @@ u64 thread_ctrl::get_affinity_mask(thread_class group)
 		}
 		case native_core_arrangement::arm_big_little:
 		{
+#ifdef __APPLE__
+			// get_arm_core_capacities() exists only on Linux, and Apple never detects this arrangement.
+			return all_cores_mask;
+#else
 			// Put the threads that gate the frame -- SPU and RSX -- on the cores
 			// that can actually keep up, and leave the little cluster for PPU and
 			// helpers. Without this the OS spreads six SPU threads across a mix of
@@ -4945,6 +5365,10 @@ u64 thread_ctrl::get_affinity_mask(thread_class group)
 			// lumped in with the A510s.
 			threshold = threshold * 3 / 4;
 
+			// Cores that exist. process_affinity_mask is all 64 bits on Android (see
+			// get_thread_affinity_mask), and every bit past the last core lands in slow_mask below.
+			u64 present_mask = 0;
+
 			for (u32 core = 0; core < 64u; core++)
 			{
 				if (~process_affinity_mask & (u64{1} << core))
@@ -4953,6 +5377,11 @@ u64 thread_ctrl::get_affinity_mask(thread_class group)
 				}
 
 				const u32 capacity = caps[core];
+
+				if (capacity)
+				{
+					present_mask |= (u64{1} << core);
+				}
 
 				((capacity && capacity >= threshold) ? fast_mask : slow_mask) |= (u64{1} << core);
 			}
@@ -5006,8 +5435,21 @@ u64 thread_ctrl::get_affinity_mask(thread_class group)
 				// spill to the little cluster keeps it out of the SPUs' way.
 				return all_cores_mask;
 			default:
-				return slow_mask;
+			{
+				// Only the little cores that exist. The bits past the last core never
+				// changed where a thread ran, but they made this mask 59 cores wide on a
+				// Snapdragon 8 Gen 2 for anyone sizing a pool to it (the pipeline compiler
+				// picked 2 workers for 3 little cores), and where every core reads as
+				// fast (expected on a Snapdragon 8 Elite, not run) they were the whole mask,
+				// which sched_setaffinity rejects with EINVAL, leaving the thread wherever
+				// it was. There it gets the fast cores, which is every core. Contributed by
+				// k1r4ct (PR #234); the 8 Elite case is confirmed on an Odin 3, whose every boot
+				// logged that EINVAL for both pipeline compiler workers.
+				const u64 helper_mask = slow_mask & present_mask;
+				return helper_mask ? helper_mask : fast_mask;
 			}
+			}
+#endif
 		}
 		case native_core_arrangement::amd_ccx:
 		{
@@ -5243,6 +5685,31 @@ void thread_ctrl::set_native_priority(int priority)
 		sig_log.warning("setpriority(%d) failed: %s", nice_value, strerror(errno));
 	}
 #else
+#if defined(__APPLE__)
+	// pthread_setschedparam takes a thread out of QoS for good, so a thread with a class moves bands instead.
+	qos_class_t own_class = QOS_CLASS_UNSPECIFIED;
+	pthread_get_qos_class_np(pthread_self(), &own_class, nullptr);
+
+	if (own_class != QOS_CLASS_UNSPECIFIED)
+	{
+		const qos_class_t wanted = priority > 0 ? QOS_CLASS_USER_INTERACTIVE : (priority < 0 ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED);
+
+		const int err = pthread_set_qos_class_self_np(wanted, 0);
+
+		if (err == 0)
+		{
+			return;
+		}
+
+		// Not expected: report once, then fall back to the policy below.
+		static atomic_t<bool> s_qos_refused{false};
+
+		if (!s_qos_refused.exchange(true))
+		{
+			sig_log.warning("pthread_set_qos_class_self_np() failed: %d (priority %d)", err, priority);
+		}
+	}
+#endif
 	int policy;
 	struct sched_param param;
 

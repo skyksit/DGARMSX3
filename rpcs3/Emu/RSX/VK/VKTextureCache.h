@@ -113,7 +113,7 @@ namespace vk
 
 			if (surface->is_depth_surface())
 			{
-				gcm_format = (surface->get_surface_depth_format() != rsx::surface_depth_format::z16) ? CELL_GCM_TEXTURE_DEPTH16 : CELL_GCM_TEXTURE_DEPTH24_D8;
+				gcm_format = (surface->get_surface_depth_format() == rsx::surface_depth_format::z16) ? CELL_GCM_TEXTURE_DEPTH16 : CELL_GCM_TEXTURE_DEPTH24_D8;
 				swap_bytes = true;
 			}
 			else
@@ -581,7 +581,12 @@ namespace vk
 		const u32 max_cached_image_pool_size = 256;
 		std::deque<cached_image_t> m_cached_images;
 		atomic_t<u64> m_cached_memory_size = { 0 };
+#if defined(__APPLE__) || defined(__ANDROID__)
+		// Mutable so the const pool-size read can lock it.
+		mutable shared_mutex m_cached_pool_lock;
+#else
 		shared_mutex m_cached_pool_lock;
+#endif
 
 		// Blocks some operations when exiting
 		atomic_t<bool> m_cache_is_exiting = false;

@@ -583,6 +583,7 @@ void GLGSRender::on_shutdown()
 	m_framebuffer_cache.clear();
 
 	m_upscaler.reset();
+	m_vertical_stretch_rows.reset();
 
 	for (auto& flip_tex_image : m_flip_tex_color)
 	{
@@ -1037,7 +1038,7 @@ void GLGSRender::load_program_env()
 		auto buf = static_cast<u8*>(mapping.first);
 
 		m_prog_buffer.fill_fragment_constants_buffer({ reinterpret_cast<float*>(buf), fragment_constants_size },
-			*ensure(m_fragment_prog), m_ctx->program.fragment_program, true);
+			*ensure(m_fragment_prog), m_ctx->program.fragment_program, false);
 
 		m_fragment_constants_buffer->bind_range(GL_FRAGMENT_CONSTANT_BUFFERS_BIND_SLOT, mapping.second, fragment_constants_size);
 	}

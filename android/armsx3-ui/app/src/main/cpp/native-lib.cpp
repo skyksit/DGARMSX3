@@ -8,6 +8,7 @@
 #include <android/dlext.h>
 #include <android/hardware_buffer.h>
 #include <android/log.h>
+#include <android/native_window_jni.h>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
@@ -47,6 +48,7 @@ struct CoreApi {
   bool (*keyboardKey)(int androidKeyCode, int unicode, bool pressed, bool repeat);
   bool (*initialize)(std::string_view rootDir, std::string_view user);
   void (*setSocInfo)(std::string_view socInfo);
+  void (*setPrivateCacheDir)(std::string_view dir);
   void (*logPreviousExit)(std::string_view line);
   bool (*processCompilationQueue)(JNIEnv *env);
   bool (*startMainThreadProcessor)(JNIEnv *env);
@@ -66,6 +68,7 @@ struct CoreApi {
   std::string (*getTitleId)();
   std::string (*getTitle)();
   unsigned long long (*getFramePeriodNs)();
+  unsigned long long (*getPresentedFrames)();
   unsigned long long (*getFrameWorkNs)();
   int (*getRsxThreadTid)();
   std::string (*getCurrentTrophyName)();
@@ -75,6 +78,8 @@ struct CoreApi {
   int (*getPadRumble)(int port);
   void (*setThermals)(float cpu, float gpu, float battery, bool show);
   void (*setRenderPosition)(bool portraitTop, int topInset);
+  void (*setCardboardVr)(bool on, int size, int spacing, int vertical);
+  void (*setVerticalStretch)(int percent);
   void (*setPadDeviceClasses)(const int *classes, int count);
   bool (*usbDeviceEvent)(int fd, int vendorId, int productId, int event);
   bool (*installFw)(JNIEnv *env, int fd, long progressId);
@@ -101,6 +106,11 @@ struct CoreApi {
   std::int32_t (*xmbPamSize)(std::int64_t handle);
   std::int64_t (*xmbPamFrame)(std::int64_t handle, std::uint8_t *dst, std::int64_t capacity);
   void (*xmbPamClose)(std::int64_t handle);
+  // XMB mode's players (src/xmb-media.cpp, src/xmb-player.cpp): songs and videos Android cannot play.
+  bool (*xmbDecodeSong)(std::string_view in, std::string_view out);
+  std::int64_t (*xmbPlayerOpen)(std::string_view path, ANativeWindow *window, std::int64_t startMs);
+  std::int64_t (*xmbPlayer)(std::int64_t handle, std::int32_t command, std::int64_t arg);
+  void (*xmbPlayerClose)(std::int64_t handle);
   int (*frameGenImportShaders)(std::string_view path);
   int (*frameGenShaderCount)();
   int (*getPlayCompileState)();
@@ -111,6 +121,10 @@ struct CoreApi {
   const char *(*rpcnAddFriend)(std::string_view npid);
   const char *(*rpcnRemoveFriend)(std::string_view npid);
   const char *(*rpcnGetFriends)();
+  const char *(*voiceChatMembers)();
+  void (*voiceChatSetMemberMuted)(const char *npid, bool muted);
+  bool (*voiceChatMicMuted)();
+  bool (*voiceChatToggleMic)();
   const char *(*rpcnFriendsSession)(bool open);
   const char *(*rpcnGetInvites)();
   const char *(*rpcnAcceptInvite)(uint64_t id);
@@ -154,6 +168,8 @@ struct CoreApi {
   void (*usbSetPassthrough)(std::string_view fds);
   int32_t (*usbPassedThrough)();
   const char *(*takeGameError)();
+  bool (*zeroFgUnavailable)();
+  bool (*takeDriverHint)();
   void (*settingsBeginBatch)();
   void (*settingsEndBatch)();
   bool (*installSplitPkg)(JNIEnv *env, const int *fds, int count, long progressId);
@@ -238,6 +254,7 @@ struct CoreLibrary : CoreApi {
     result.keyboardKey = reinterpret_cast<decltype(keyboardKey)>(dlsym(handle, "_armsx3_keyboardKey"));
     result.initialize = reinterpret_cast<decltype(initialize)>(dlsym(handle, "_armsx3_initialize"));
     result.setSocInfo = reinterpret_cast<decltype(setSocInfo)>(dlsym(handle, "_armsx3_setSocInfo"));
+    result.setPrivateCacheDir = reinterpret_cast<decltype(setPrivateCacheDir)>(dlsym(handle, "_armsx3_setPrivateCacheDir"));
     result.logPreviousExit = reinterpret_cast<decltype(logPreviousExit)>(dlsym(handle, "_armsx3_logPreviousExit"));
     result.processCompilationQueue = reinterpret_cast<decltype(processCompilationQueue)>(dlsym(handle, "_armsx3_processCompilationQueue"));
     result.startMainThreadProcessor = reinterpret_cast<decltype(startMainThreadProcessor)>(dlsym(handle, "_armsx3_startMainThreadProcessor"));
@@ -256,6 +273,7 @@ struct CoreLibrary : CoreApi {
     result.getTitleId = reinterpret_cast<decltype(getTitleId)>(dlsym(handle, "_armsx3_getTitleId"));
     result.getTitle = reinterpret_cast<decltype(getTitle)>(dlsym(handle, "_armsx3_getTitle"));
     result.getFramePeriodNs = reinterpret_cast<decltype(getFramePeriodNs)>(dlsym(handle, "_armsx3_getFramePeriodNs"));
+    result.getPresentedFrames = reinterpret_cast<decltype(getPresentedFrames)>(dlsym(handle, "_armsx3_getPresentedFrames"));
     result.getFrameWorkNs = reinterpret_cast<decltype(getFrameWorkNs)>(dlsym(handle, "_armsx3_getFrameWorkNs"));
     result.getRsxThreadTid = reinterpret_cast<decltype(getRsxThreadTid)>(dlsym(handle, "_armsx3_getRsxThreadTid"));
     result.getCurrentTrophyName = reinterpret_cast<decltype(getCurrentTrophyName)>(dlsym(handle, "_armsx3_getCurrentTrophyName"));
@@ -266,6 +284,8 @@ struct CoreLibrary : CoreApi {
     result.setThermals = reinterpret_cast<decltype(setThermals)>(dlsym(handle, "_armsx3_setThermals"));
     // Optional: a core built before this simply centres the image, as it always did.
     result.setRenderPosition = reinterpret_cast<decltype(setRenderPosition)>(dlsym(handle, "_armsx3_setRenderPosition"));
+    result.setCardboardVr = reinterpret_cast<decltype(setCardboardVr)>(dlsym(handle, "_armsx3_setCardboardVr"));
+    result.setVerticalStretch = reinterpret_cast<decltype(setVerticalStretch)>(dlsym(handle, "_armsx3_setVerticalStretch"));
     // Optional: a core without it reports every port as a standard pad, as it always did.
     result.setPadDeviceClasses = reinterpret_cast<decltype(setPadDeviceClasses)>(dlsym(handle, "_armsx3_setPadDeviceClasses"));
     result.usbDeviceEvent = reinterpret_cast<decltype(usbDeviceEvent)>(dlsym(handle, "_armsx3_usbDeviceEvent"));
@@ -298,6 +318,10 @@ struct CoreLibrary : CoreApi {
     result.rpcnAddFriend = reinterpret_cast<decltype(rpcnAddFriend)>(dlsym(handle, "_armsx3_rpcnAddFriend"));
     result.rpcnRemoveFriend = reinterpret_cast<decltype(rpcnRemoveFriend)>(dlsym(handle, "_armsx3_rpcnRemoveFriend"));
     result.rpcnGetFriends = reinterpret_cast<decltype(rpcnGetFriends)>(dlsym(handle, "_armsx3_rpcnGetFriends"));
+    result.voiceChatMembers = reinterpret_cast<decltype(voiceChatMembers)>(dlsym(handle, "_armsx3_voiceChatMembers"));
+    result.voiceChatSetMemberMuted = reinterpret_cast<decltype(voiceChatSetMemberMuted)>(dlsym(handle, "_armsx3_voiceChatSetMemberMuted"));
+    result.voiceChatMicMuted = reinterpret_cast<decltype(voiceChatMicMuted)>(dlsym(handle, "_armsx3_voiceChatMicMuted"));
+    result.voiceChatToggleMic = reinterpret_cast<decltype(voiceChatToggleMic)>(dlsym(handle, "_armsx3_voiceChatToggleMic"));
     result.rpcnFriendsSession = reinterpret_cast<decltype(rpcnFriendsSession)>(dlsym(handle, "_armsx3_rpcnFriendsSession"));
     result.rpcnGetInvites = reinterpret_cast<decltype(rpcnGetInvites)>(dlsym(handle, "_armsx3_rpcnGetInvites"));
     result.rpcnAcceptInvite = reinterpret_cast<decltype(rpcnAcceptInvite)>(dlsym(handle, "_armsx3_rpcnAcceptInvite"));
@@ -338,6 +362,8 @@ struct CoreLibrary : CoreApi {
     result.usbSetPassthrough = reinterpret_cast<decltype(usbSetPassthrough)>(dlsym(handle, "_armsx3_usbSetPassthrough"));
     result.usbPassedThrough = reinterpret_cast<decltype(usbPassedThrough)>(dlsym(handle, "_armsx3_usbPassedThrough"));
     result.takeGameError = reinterpret_cast<decltype(takeGameError)>(dlsym(handle, "_armsx3_takeGameError"));
+    result.zeroFgUnavailable = reinterpret_cast<decltype(zeroFgUnavailable)>(dlsym(handle, "_armsx3_zeroFgUnavailable"));
+    result.takeDriverHint = reinterpret_cast<decltype(takeDriverHint)>(dlsym(handle, "_armsx3_takeDriverHint"));
     result.settingsSet = reinterpret_cast<decltype(settingsSet)>(dlsym(handle, "_armsx3_settingsSet"));
     result.xmbDecodeAudio = reinterpret_cast<decltype(xmbDecodeAudio)>(dlsym(handle, "_armsx3_xmbDecodeAudio"));
     result.xmbDecodePamAudio = reinterpret_cast<decltype(xmbDecodePamAudio)>(dlsym(handle, "_armsx3_xmbDecodePamAudio"));
@@ -345,6 +371,10 @@ struct CoreLibrary : CoreApi {
     result.xmbPamSize = reinterpret_cast<decltype(xmbPamSize)>(dlsym(handle, "_armsx3_xmbPamSize"));
     result.xmbPamFrame = reinterpret_cast<decltype(xmbPamFrame)>(dlsym(handle, "_armsx3_xmbPamFrame"));
     result.xmbPamClose = reinterpret_cast<decltype(xmbPamClose)>(dlsym(handle, "_armsx3_xmbPamClose"));
+    result.xmbDecodeSong = reinterpret_cast<decltype(xmbDecodeSong)>(dlsym(handle, "_armsx3_xmbDecodeSong"));
+    result.xmbPlayerOpen = reinterpret_cast<decltype(xmbPlayerOpen)>(dlsym(handle, "_armsx3_xmbPlayerOpen"));
+    result.xmbPlayer = reinterpret_cast<decltype(xmbPlayer)>(dlsym(handle, "_armsx3_xmbPlayer"));
+    result.xmbPlayerClose = reinterpret_cast<decltype(xmbPlayerClose)>(dlsym(handle, "_armsx3_xmbPlayerClose"));
     // Resolved without ensure(): a core built before frame generation existed simply has no such
     // symbol, and refusing to load it over a missing optional feature would be worse than the
     // feature being absent. The Kotlin side treats a null here as "unsupported".
@@ -698,6 +728,15 @@ extern "C" JNIEXPORT jboolean JNICALL Java_net_rpcsx_RPCSX_initialize(
   return coreLib.initialize(unwrap(env, rootDir), unwrap(env, user));
 }
 
+// Before initialize(): the app's private cache folder, where the SPU object cache lives. Null on
+// cores older than this export, which keep that cache beside the game's other caches.
+extern "C" JNIEXPORT void JNICALL
+Java_net_rpcsx_RPCSX_setPrivateCacheDir(JNIEnv *env, jobject, jstring dir) {
+  if (coreLib.setPrivateCacheDir != nullptr) {
+    coreLib.setPrivateCacheDir(unwrap(env, dir));
+  }
+}
+
 // After initialize(), once the core's log file is open. Null on cores older than this export.
 extern "C" JNIEXPORT void JNICALL
 Java_net_rpcsx_RPCSX_logPreviousExit(JNIEnv *env, jobject, jstring line) {
@@ -953,6 +992,27 @@ extern "C" JNIEXPORT void JNICALL Java_net_rpcsx_RPCSX_setRenderPosition(
   coreLib.setRenderPosition(portraitTop == JNI_TRUE, topInset);
 }
 
+// Cardboard VR: the picture twice, side by side (android/src/armsx3-core.cpp, _armsx3_setCardboardVr).
+extern "C" JNIEXPORT void JNICALL Java_net_rpcsx_RPCSX_setCardboardVr(
+    JNIEnv *, jobject, jboolean on, jint size, jint spacing, jint vertical) {
+  if (coreLib.setCardboardVr == nullptr) {
+    return;
+  }
+
+  coreLib.setCardboardVr(on == JNI_TRUE, size, spacing, vertical);
+}
+
+// Vertical Stretch: the picture's height in percent of the fitted one's (android/src/armsx3-core.cpp,
+// _armsx3_setVerticalStretch).
+extern "C" JNIEXPORT void JNICALL Java_net_rpcsx_RPCSX_setVerticalStretch(
+    JNIEnv *, jobject, jint percent) {
+  if (coreLib.setVerticalStretch == nullptr) {
+    return;
+  }
+
+  coreLib.setVerticalStretch(percent);
+}
+
 extern "C" JNIEXPORT void JNICALL Java_net_rpcsx_RPCSX_setPadDeviceClasses(
     JNIEnv *env, jobject, jintArray classes) {
   if (coreLib.setPadDeviceClasses == nullptr || classes == nullptr) {
@@ -1181,6 +1241,43 @@ extern "C" JNIEXPORT jboolean JNICALL Java_net_rpcsx_RPCSX_xmbDecodeAudio(
       return false;
   }
   return coreLib.xmbDecodeAudio(unwrap(env, jin), unwrap(env, jout));
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_net_rpcsx_RPCSX_xmbDecodeSong(
+    JNIEnv *env, jobject, jstring jin, jstring jout) {
+  if (coreLib.xmbDecodeSong == nullptr) {
+      return false;
+  }
+  return coreLib.xmbDecodeSong(unwrap(env, jin), unwrap(env, jout));
+}
+
+// The video player takes the surface's window and releases it when it is closed, or at once when it
+// cannot open the file.
+extern "C" JNIEXPORT jlong JNICALL Java_net_rpcsx_RPCSX_xmbPlayerOpen(
+    JNIEnv *env, jobject, jstring jpath, jobject surface, jlong startMs) {
+  if (coreLib.xmbPlayerOpen == nullptr || surface == nullptr) {
+      return 0;
+  }
+  ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
+  if (window == nullptr) {
+      return 0;
+  }
+  return coreLib.xmbPlayerOpen(unwrap(env, jpath), window, startMs);
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_net_rpcsx_RPCSX_xmbPlayer(
+    JNIEnv *, jobject, jlong handle, jint command, jlong arg) {
+  if (coreLib.xmbPlayer == nullptr || handle == 0) {
+      return -1;
+  }
+  return coreLib.xmbPlayer(handle, command, arg);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_net_rpcsx_RPCSX_xmbPlayerClose(
+    JNIEnv *, jobject, jlong handle) {
+  if (coreLib.xmbPlayerClose != nullptr && handle != 0) {
+      coreLib.xmbPlayerClose(handle);
+  }
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_net_rpcsx_RPCSX_xmbDecodePamAudio(
@@ -1798,6 +1895,16 @@ Java_net_rpcsx_RPCSX_getFramePeriodNs(JNIEnv *, jobject) {
   return static_cast<jlong>(coreLib.getFramePeriodNs());
 }
 
+// The frames the game has presented so far, 0 on a core too old to count them. The app takes an
+// FPS from two readings, as RPCS3's performance overlay takes its framerate.
+extern "C" JNIEXPORT jlong JNICALL
+Java_net_rpcsx_RPCSX_getPresentedFrames(JNIEnv *, jobject) {
+  if (coreLib.getPresentedFrames == nullptr) {
+    return 0;
+  }
+  return static_cast<jlong>(coreLib.getPresentedFrames());
+}
+
 extern "C" JNIEXPORT jlong JNICALL
 Java_net_rpcsx_RPCSX_getFrameWorkNs(JNIEnv *, jobject) {
   if (coreLib.getFrameWorkNs == nullptr) {
@@ -2037,6 +2144,16 @@ Java_net_rpcsx_RPCSX_usbPassedThrough(JNIEnv *, jobject) {
   return coreLib.usbPassedThrough ? coreLib.usbPassedThrough() : 0;
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_net_rpcsx_RPCSX_zeroFgUnavailable(JNIEnv *, jobject) {
+  return coreLib.zeroFgUnavailable && coreLib.zeroFgUnavailable() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_net_rpcsx_RPCSX_takeDriverHint(JNIEnv *, jobject) {
+  return coreLib.takeDriverHint && coreLib.takeDriverHint() ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_net_rpcsx_RPCSX_takeGameError(JNIEnv *env, jobject) {
   const char *reason = coreLib.takeGameError ? coreLib.takeGameError() : nullptr;
@@ -2134,6 +2251,35 @@ Java_net_rpcsx_RPCSX_rpcnGetFriends(JNIEnv *env, jobject) {
 
   const char *msg = coreLib.rpcnGetFriends();
   return env->NewStringUTF(msg ? msg : "{}");
+}
+
+// In-game voice chat: the other players, muting them, and our own microphone.
+extern "C" JNIEXPORT jstring JNICALL
+Java_net_rpcsx_RPCSX_voiceChatMembers(JNIEnv *env, jobject) {
+  const char *msg = coreLib.voiceChatMembers ? coreLib.voiceChatMembers() : nullptr;
+  return env->NewStringUTF(msg ? msg : "[]");
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_net_rpcsx_RPCSX_voiceChatSetMemberMuted(JNIEnv *env, jobject, jstring npid, jboolean muted) {
+  if (!coreLib.voiceChatSetMemberMuted || !npid) return;
+
+  const char *c = env->GetStringUTFChars(npid, nullptr);
+  if (!c) return;
+  const std::string name = c;
+  env->ReleaseStringUTFChars(npid, c);
+
+  coreLib.voiceChatSetMemberMuted(name.c_str(), muted);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_net_rpcsx_RPCSX_voiceChatMicMuted(JNIEnv *, jobject) {
+  return coreLib.voiceChatMicMuted && coreLib.voiceChatMicMuted();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_net_rpcsx_RPCSX_voiceChatToggleMic(JNIEnv *, jobject) {
+  return coreLib.voiceChatToggleMic && coreLib.voiceChatToggleMic();
 }
 
 extern "C" JNIEXPORT jstring JNICALL

@@ -4,6 +4,11 @@
 #include "vkutils/graphics_pipeline_state.hpp"
 #include "util/fnv_hash.hpp"
 
+#include <array>
+#ifdef __APPLE__
+#include <deque>
+#endif
+
 namespace vk
 {
 	class render_device;
@@ -71,7 +76,8 @@ namespace vk
 			COMPILE_INLINE = 1,
 			COMPILE_DEFERRED = 2,
 			SEPARATE_SHADER_OBJECTS = 4,
-			USE_LAST_PROVOKING_VERTEX = 8
+			USE_LAST_PROVOKING_VERTEX = 8,
+			VERTEX_FETCH_SPEC_INPUTS = 16  // ARMSX3: the vertex shader declares the vertex fetch specialization inputs (vk_vspec.h)
 		};
 
 		using op_flags = rsx::flags32_t;
@@ -103,6 +109,16 @@ namespace vk
 			const std::vector<glsl::program_input>& vs_inputs = {},
 			const std::vector<glsl::program_input>& fs_inputs = {});
 
+		// ARMSX3: the same, with the vertex shader specialized on an attribute layout (vk_vspec.h)
+		std::unique_ptr<glsl::program> compile(
+			const vk::pipeline_props &create_info,
+			const std::array<u32, 16>& vtx_spec,
+			VkShaderModule vs,
+			VkShaderModule fs,
+			op_flags flags, callback_t callback,
+			const std::vector<glsl::program_input>& vs_inputs,
+			const std::vector<glsl::program_input>& fs_inputs);
+
 		std::unique_ptr<glsl::program> compile(
 			graphics_pipe_create_callback_t get_create_info,
 			op_flags flags, callback_t callback,
@@ -111,6 +127,14 @@ namespace vk
 
 		void operator()();
 
+#ifdef __APPLE__
+		// This worker's async jobs, queued or compiling; get_pipe_compiler() picks the fewest.
+		u32 pending_jobs() const { return m_pending_jobs.observe(); }
+
+		// A deferred job a skipped draw would hurt most; the worker takes it before its other queued jobs.
+		static constexpr op_flags COMPILE_URGENT = 32;
+
+#endif
 	private:
 		class compute_pipeline_props : public VkComputePipelineCreateInfo
 		{
@@ -137,6 +161,7 @@ namespace vk
 			compute_pipeline_props compute_data;
 			VkShaderModule graphics_modules[2];
 			std::vector<glsl::program_input> inputs;
+			std::array<u32, 16> vtx_spec{}; // ARMSX3: vertex fetch specialization, all zero = none
 
 			op_flags flags;
 
@@ -146,10 +171,12 @@ namespace vk
 				const std::vector<glsl::program_input>& vs_in,
 				const std::vector<glsl::program_input>& fs_in,
 				op_flags flags_,
-				callback_t func)
+				callback_t func,
+				const std::array<u32, 16>& spec = {})
 			{
 				callback_func = func;
 				graphics_data = props;
+				vtx_spec = spec;
 				graphics_modules[0] = modules[0];
 				graphics_modules[1] = modules[1];
 				is_graphics_job = true;
@@ -200,6 +227,15 @@ namespace vk
 
 		const vk::render_device* m_device = nullptr;
 		lf_queue<pipe_compiler_job> m_work_queue;
+#ifdef __APPLE__
+		atomic_t<u32> m_pending_jobs{0};
+
+		// Jobs taken off m_work_queue, urgent ones apart; only the worker thread touches these.
+		std::deque<pipe_compiler_job> m_urgent_jobs;
+		std::deque<pipe_compiler_job> m_queued_jobs;
+
+		std::deque<pipe_compiler_job>* next_job_queue();
+#endif
 		VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
 
 		std::unique_ptr<glsl::program> int_compile_compute_pipe(
@@ -218,7 +254,8 @@ namespace vk
 			VkShaderModule modules[2],
 			const std::vector<glsl::program_input>& vs_inputs,
 			const std::vector<glsl::program_input>& fs_inputs,
-			op_flags flags);
+			op_flags flags,
+			const std::array<u32, 16>* vtx_spec = nullptr);
 
 		std::unique_ptr<glsl::program> int_compile_graphics_pipe(
 			graphics_pipe_create_callback_t pipe_info_create_fn,
@@ -231,6 +268,19 @@ namespace vk
 	void resize_pipe_compiler(int num_worker_threads = 0);
 	void destroy_pipe_compiler();
 	pipe_compiler* get_pipe_compiler();
+
+#ifdef __APPLE__
+	// Background graphics compiles since the last flip; the RSX thread logs and clears them.
+	struct pipe_compile_stats
+	{
+		atomic_t<u32> jobs{};
+		atomic_t<u64> total_us{};
+		atomic_t<u64> max_us{};
+		atomic_t<u32> max_qos{};
+	};
+
+	extern pipe_compile_stats g_pipe_compile_stats;
+#endif
 }
 
 namespace rpcs3

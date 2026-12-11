@@ -172,6 +172,12 @@ def components():
           block("3rdparty/GPUOpen/include/ffx_a.h", r"Copyright \(c\) 2021 Advanced Micro Devices", r"THE SOFTWARE\.")),
         c("Snapdragon Game Super Resolution", "BSD-3-Clause", text_id="bsd-3-clause",
           notice="Copyright (c) 2025, Qualcomm Innovation Center, Inc. All rights reserved."),
+        c("ZeroFG", "GPL-2.0-or-later", text_id="gpl-2.0",
+          notice="Copyright 2026 the ZeroFG authors. ZeroFG is available under Apache-2.0 or GPL-2.0-or-later; "
+                 "ARMSX3 uses it under GPL-2.0-or-later. Source code: https://github.com/hy300leosquizz-ctrl/ZeroFG"),
+        c("Xenia", "BSD-3-Clause", lic("xenia-LICENSE.txt"),
+          notice="Parts of ZeroFG's presenter come from the Xenia project's Vulkan presenter."),
+        c("{fmt}", "MIT", lic("fmt-LICENSE.txt"), notice="Used by ZeroFG."),
 
         # The app's own native libraries.
         c("libadrenotools", "BSD-2-Clause", lic("libadrenotools-LICENSE.txt")),
@@ -231,6 +237,20 @@ def components():
         c("Echoes of the Past", "CC0-1.0",
           notice="The avatar picker's music, by isaiah658. "
                  "https://opengameart.org/content/echoes-of-the-past"),
+
+        # Deep Space and Solar System visualizer data, shrunk by android/tools/deepspace_assets.py
+        c("Solar System Scope planet maps", "CC-BY-4.0",
+          notice="The Solar System visualizer's planet, Moon and Sun surfaces, resized. "
+                 "Solar System Scope, based on NASA mission data. https://www.solarsystemscope.com/textures/ "
+                 "License: https://creativecommons.org/licenses/by/4.0/"),
+        c("Planck cosmic microwave background map", "CC-BY-4.0",
+          notice="The Deep Space visualizer's microwave sky: ESA and the Planck Collaboration (SMICA map), resized. "
+                 "License: https://creativecommons.org/licenses/by/4.0/"),
+        c("HYG star database", "CC-BY-SA-4.0",
+          notice="Star positions, brightness and colour for the Deep Space and Solar System visualizers, "
+                 "from HYG v4.0 by David Nash (astronexus): the night sky, and every star within 62 parsecs, repacked. "
+                 "https://github.com/astronexus/HYG-Database "
+                 "License: https://creativecommons.org/licenses/by-sa/4.0/"),
     ]
 
 

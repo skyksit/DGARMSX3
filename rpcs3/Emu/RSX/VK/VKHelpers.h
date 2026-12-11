@@ -76,6 +76,12 @@ namespace vk
 	void release_global_submit_lock();
 	void queue_submit(const vk::queue_submit_t* packet);
 
+#ifdef __APPLE__
+	// Installed by the host; true while the app may not send GPU work, which Metal answers by losing the device
+	extern bool (*g_gpu_work_refused)();
+	void wait_while_gpu_work_refused();
+#endif
+
 	template<class T>
 	T* get_compute_task();
 
@@ -154,6 +160,13 @@ namespace vk
 	// Handle unexpected submit with dangling occlusion query
 	// TODO: Move queries out of the renderer!
 	void do_query_cleanup(vk::command_buffer& cmd);
+
+	// Reads of the colour target a draw renders to (VKDraw.cpp, render_target::texture_barrier).
+	// elide: no barrier before such a read when nothing has written the channels it reads since the last one.
+	// check: a test mode that reads same-pixel reads at the pixel directly and paints any miss magenta.
+	enum class selfread_mode_t : u8 { off, elide, check };
+	selfread_mode_t selfread_mode();
+	constexpr u32 selfread_control_bit = 31; // texture control word bit carrying the per-draw flag
 
 	struct blitter
 	{

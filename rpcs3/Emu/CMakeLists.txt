@@ -29,6 +29,16 @@ if(USE_ASAN)
     set_source_files_properties(../../Utilities/Thread.cpp PROPERTIES COMPILE_DEFINITIONS USE_ASAN)
 endif()
 
+# ARMSX3: native SPU programs must round every float step on its own, exactly as the recompiled SPU code
+# does (SPUNativeCode.h). They run on SPU threads, which flush denormals to zero (FPCR.FZ): without telling
+# the compiler, it turns a float compare with zero into a bit test, which counts a denormal as non-zero
+# where the hardware compare does not.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set_source_files_properties(Cell/SPUNativeCode.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math;-fdenormal-fp-math=preserve-sign")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+    set_source_files_properties(Cell/SPUNativeCode.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
+endif()
+
 # GCC overemits weak type information when using LTO
 # This causes an issue with LLVM 22 which is build without RTTI
 # Issue is specifically related to vfs::ProxyFileSystem
@@ -111,6 +121,14 @@ set_source_files_properties("../util/yaml.cpp" PROPERTIES
     SKIP_PRECOMPILE_HEADERS ON
 )
 
+# Frontend main-thread callbacks may throw through the wrapper System.cpp builds.
+if(APPLE)
+    set_source_files_properties("System.cpp" PROPERTIES
+        COMPILE_FLAGS "$<IF:$<CXX_COMPILER_ID:MSVC>,/EHsc,-fexceptions>"
+        SKIP_PRECOMPILE_HEADERS ON
+    )
+endif()
+
 # Crypto
 target_sources(rpcs3_emu PRIVATE
     ../Crypto/aes.cpp
@@ -152,10 +170,16 @@ target_sources(rpcs3_emu PRIVATE
     Audio/AudioDumper.cpp
     Audio/AudioBackend.cpp
     Audio/Cubeb/CubebBackend.cpp
-    Audio/Oboe/OboeBackend.cpp
-    Audio/Oboe/OboeCapture.cpp
     Audio/Cubeb/cubeb_enumerator.cpp
 )
+
+# Oboe headers exist only in Android builds.
+if(ANDROID)
+    target_sources(rpcs3_emu PRIVATE
+        Audio/Oboe/OboeBackend.cpp
+        Audio/Oboe/OboeCapture.cpp
+    )
+endif()
 
 if(USE_FAUDIO)
     find_package(SDL3)
@@ -198,6 +222,8 @@ target_sources(rpcs3_emu PRIVATE
     Cell/SPUInterpreter.cpp
     Cell/SPUCommonRecompiler.cpp
     Cell/SPULLVMRecompiler.cpp
+    Cell/SPUNativeCode.cpp
+    Cell/SPUNativePrograms.cpp
     Cell/SPUThread.cpp
     Cell/lv2/lv2.cpp
     Cell/lv2/sys_bdemu.cpp
@@ -408,13 +434,20 @@ target_sources(rpcs3_emu PRIVATE
     CPU/CPUTranslator.cpp
 )
 
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|arm64|aarch64")
+# CMAKE_SYSTEM_PROCESSOR is empty on an iOS cross-compile.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|arm64|aarch64" OR (IOS AND CMAKE_OSX_ARCHITECTURES MATCHES "arm64|ARM64|aarch64"))
     target_sources(rpcs3_emu PRIVATE
-        CPU/Backends/AArch64/AArch64ASM.cpp
         CPU/Backends/AArch64/AArch64Common.cpp
-        CPU/Backends/AArch64/AArch64JIT.cpp
         CPU/Backends/AArch64/AArch64Signal.cpp
     )
+
+    # These two use llvm types without an LLVM_AVAILABLE guard.
+    if(WITH_LLVM)
+        target_sources(rpcs3_emu PRIVATE
+            CPU/Backends/AArch64/AArch64ASM.cpp
+            CPU/Backends/AArch64/AArch64JIT.cpp
+        )
+    endif()
 endif()
 
 
@@ -482,6 +515,9 @@ target_sources(rpcs3_emu PRIVATE
     NP/upnp_config.cpp
     NP/upnp_handler.cpp
     NP/ip_address.cpp
+	NP/cmrc2_entitlements.cpp
+	NP/cmrc2_products.cpp
+	NP/cmrc2_util.cpp
     NP/generated/np2_structs.pb.cc
 )
 
@@ -533,6 +569,7 @@ target_sources(rpcs3_emu PRIVATE
     RSX/Overlays/HomeMenu/overlay_home_menu_settings.cpp
     RSX/Overlays/HomeMenu/overlay_home_menu_savestate.cpp
     RSX/Overlays/HomeMenu/overlay_home_menu_sidebar_page.cpp
+    RSX/Overlays/HomeMenu/overlay_home_menu_voice_chat.cpp
     RSX/Overlays/BigPicture/overlay_big_picture.cpp
     RSX/Overlays/BigPicture/overlay_big_picture_game_details.cpp
     RSX/Overlays/BigPicture/overlay_big_picture_game_grid.cpp

@@ -172,8 +172,23 @@ object ConfigDatabase {
         // Capping how many SPU threads run at once makes jobs run late, which is what exposes that
         // race. Back on 0 he got through, and the crash never appeared in 38 of our own runs at 0.
         // Pinned here, per title, so a global 3 cannot bring it back.
-        "BCUS98234" to "Video:\n  Write Color Buffers: false\nCore:\n  Preferred SPU Threads: 0\n",
-        "BCES01007" to "Video:\n  Write Color Buffers: false\nCore:\n  Preferred SPU Threads: 0\n",
+        //
+        // Fence Poll Completion Markers (Video/Vulkan; off elsewhere). On the Turnip build measured
+        // (Mesa 26.3.0-devel; Mesa main now polls) a zero-timeout fence poll waits for the fence
+        // instead of answering. With frame generation on, the RSX thread slept in the poll it makes
+        // after every flip until the GPU had finished the frame, while the game's next commands were
+        // already queued. With the markers, a poll of a command buffer the GPU has not reached
+        // answers "not yet" without asking the driver. Campaign, frame generation x2, off -> on:
+        // [to be measured on current master, alternated runs].
+        //
+        // SPU Inline Interrupt Idioms on (Core; off elsewhere). The game's SPU code wraps its DMA
+        // sequences in bid/bie, and without the setting the code after each one runs as a function
+        // of its own, reached through the dispatcher: in one of its SPU function lists, 4,206 of
+        // 10,264 functions begin right after one. Campaign, steady state, off -> on: [to be
+        // measured on current master, alternated runs]. The bie half needs SPU Block Size Mega,
+        // which RPCS3's database entry for the game sets. Both contributed by k1r4ct (issue #281).
+        "BCUS98234" to "Video:\n  Write Color Buffers: false\n  Vulkan:\n    Fence Poll Completion Markers: true\nCore:\n  Preferred SPU Threads: 0\n  SPU Inline Interrupt Idioms: true\n",
+        "BCES01007" to "Video:\n  Write Color Buffers: false\n  Vulkan:\n    Fence Poll Completion Markers: true\nCore:\n  Preferred SPU Threads: 0\n  SPU Inline Interrupt Idioms: true\n",
 
         // Spider-Man: Web of Shadows: Accurate SPU Reservations off.
         //
@@ -243,6 +258,16 @@ object ConfigDatabase {
         "BLES00875" to "Core:\n  PPU Event Wake-Up Delay: 35\n",
         "BLJM60180" to "Core:\n  PPU Event Wake-Up Delay: 35\n",
         "BLUD80019" to "Core:\n  PPU Event Wake-Up Delay: 35\n",
+        // Metal Gear Rising: Revengeance: Accurate SPU DMA on, so an SPU reads each 128-byte line of the
+        // game's SPURS job data whole, never half of an update another core is writing. Set for the
+        // random mid-game freeze one tester hit on an 8 Gen 2 (BLJM60554, 12-08: the job chains stop and
+        // every SPU goes idle); not confirmed to fix it. US and JP discs, EU disc and EU PSN. And (US, JP)
+        // a 10 ms audio buffer, as RPCS3's wiki recommends for this game. It stops the stutter in the
+        // pre-rendered cutscenes; longer buffers bring it back.
+        "BLUS31045" to "Core:\n  Accurate SPU DMA: true\nAudio:\n  Desired Audio Buffer Duration: 10\n",
+        "BLJM60554" to "Core:\n  Accurate SPU DMA: true\nAudio:\n  Desired Audio Buffer Duration: 10\n",
+        "BLES01750" to "Core:\n  Accurate SPU DMA: true\n",
+        "NPEB01228" to "Core:\n  Accurate SPU DMA: true\n",
 
         // Blitz: The League II: SPU MMIO Delay on at 300 us (upstream elad335 #19851, RPCS3 issue
         // #11529), Pause Game During SPU Compilation, and a 3072 MB VRAM allocation limit.
@@ -262,6 +287,36 @@ object ConfigDatabase {
         // alone halves the frame rate (Odin 3, 10-14). The EU disc is the same game and was not tested.
         "BLUS30203" to "Core:\n  SPU MMIO Delay Enabled: true\n  SPU MMIO Delay: 300\n  Pause Game During SPU Compilation: true\nVideo:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
         "BLES00397" to "Core:\n  SPU MMIO Delay Enabled: true\n  SPU MMIO Delay: 300\n  Pause Game During SPU Compilation: true\nVideo:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        // LEGO Batman 2: DC Super Heroes: a 3072 MB VRAM allocation limit. A player on a Galaxy A56
+        // (Exynos 1580, Xclipse 540) got a video memory error at the 2048 MB cap phones get, raised
+        // the limit to 3072 MB and played on (12-03). The same engine's LEGO Harry Potter grows its
+        // upload rings in bursts that reach the cap (Odin 3, 10-10). This title only, as with Blitz:
+        // the cap exists because video memory is the phone's RAM. Retail US/EU, the US/EU PSN
+        // releases and the two demos.
+        "BLUS30837" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLES01613" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPUB30807" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPEB01032" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPUB90789" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPEB90434" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        // God of War Collection: a 3072 MB VRAM allocation limit. A player had problems at the 2048 MB
+        // cap phones get, raised it to 4096 and everything ran perfectly, then confirmed 3072 is enough
+        // (12-05). This title only, as with Blitz: the cap exists because video memory is the phone's
+        // RAM. The collection discs (US, EU, EU alt, JP) and its JP PSN release, plus the separate PSN
+        // releases of God of War HD and God of War II HD, which are the same ports.
+        "BCUS98229" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BCES00791" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BCES00800" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLJM60200" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPJA00066" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPUA80490" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPEA00255" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPHA80104" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPJA00061" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPUA80491" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPEA00256" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPJA00062" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPHA80105" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
         // Sonic Generations: MFC command shuffling at 1, upstream's "Delay Each Odd MFC Command"
         // (elad335, RPCS3 #19873 + #19891: "stable and graphics are good with the MFC option").
         // Without it the RSDX job system stops an SPU with STOP 0 after a while (RPCS3 issue #13072).
@@ -276,6 +331,149 @@ object ConfigDatabase {
         "NPUB90567" to "Core:\n  MFC Commands Shuffling Limit: 1\n",
         "NPUB90604" to "Core:\n  MFC Commands Shuffling Limit: 1\n",
 
+        // Naughty Bear: Panic in Paradise: SPU Block Size Mega.
+        //
+        // The game draws through one raw SPU that interprets a command stream of about 1 MB a frame,
+        // tens of thousands of commands, each a few calls into the program's reader, a handler and
+        // its DMA helper. On Safe every call site ends a compiled function, so each call and return
+        // goes back through the dispatcher; Mega assumes calls return and keeps the code after them
+        // in the caller. On Safe that SPU sat at 100% of a core in play and the game dipped to 18-20
+        // fps with the RSX at 28% and the CPU at about 40% overall (Odin 3, 11-04).
+        "NPUB30828" to "Core:\n  SPU Block Size: Mega\n",
+        "NPEB01054" to "Core:\n  SPU Block Size: Mega\n",
+
+        // Final Fantasy XIII: SPU Block Size Mega and Stub PPU Traps 20.
+        //
+        // Mega: see Naughty Bear above. Stub PPU Traps N makes a PPU trap skip N instructions and
+        // carry on instead of stopping the game with "PPU Trap!" (ppu_trap in PPUThread.cpp). It
+        // sits here with the block size rather than in GameDefaults: this layer is applied over
+        // config.yml, so it beats the stock 0 GameDefaults writes there on every boot.
+        //
+        // MRTC00003 is the title ID the US disc reports, and the only one RPCS3's patch file knows
+        // the game by. The others are the serials RPCS3's compatibility list gives it (US, EU, JP,
+        // Asia).
+        "MRTC00003" to "Core:\n  SPU Block Size: Mega\n  Stub PPU Traps: 20\n",
+        "BLUS30416" to "Core:\n  SPU Block Size: Mega\n  Stub PPU Traps: 20\n",
+        "BLES00783" to "Core:\n  SPU Block Size: Mega\n  Stub PPU Traps: 20\n",
+        "BLJM67005" to "Core:\n  SPU Block Size: Mega\n  Stub PPU Traps: 20\n",
+        "BCAS25005" to "Core:\n  SPU Block Size: Mega\n  Stub PPU Traps: 20\n",
+
+        // God of War III: SPU XFloat Accuracy Relaxed. At the default (Approximate) its cutscenes
+        // render with graphical errors, and Relaxed clears them (user, Odin 3, 11-06). Relaxed keeps
+        // the approximate path only for FCGT, FNMS, FREST and FRSQEST (system_config_types.h).
+        //
+        // Here rather than in GameDefaults for the reason given at Final Fantasy XIII, and one more:
+        // XFloat is also on the Fixes and Performance tabs, and GameDefaults writes its stock value
+        // after that push on every boot, which would reset a player's own XFloat choice in every
+        // other game. Every serial RPCS3 lists for the game: the discs (US, EU twice, Asia, Korea,
+        // Japan) and the E3 demo.
+        "BCUS98111" to "Core:\n  SPU XFloat Accuracy: Relaxed\n",
+        "BCES00510" to "Core:\n  SPU XFloat Accuracy: Relaxed\n",
+        "BCES00799" to "Core:\n  SPU XFloat Accuracy: Relaxed\n",
+        "BCAS25003" to "Core:\n  SPU XFloat Accuracy: Relaxed\n",
+        "BCKS15003" to "Core:\n  SPU XFloat Accuracy: Relaxed\n",
+        "BCJS37001" to "Core:\n  SPU XFloat Accuracy: Relaxed\n",
+        "NPUA70080" to "Core:\n  SPU XFloat Accuracy: Relaxed\n",
+
+        // Ratchet & Clank Future: Tools of Destruction and Quest for Booty, and Ratchet & Clank:
+        // Into the Nexus: Thread Scheduler Mode RPCS3 Scheduler and SPU GETLLAR Busy Waiting
+        // Percentage 0.
+        //
+        // In combat the main PPU thread is the limit; in ToD the RSX thread waits 16-20 ms a frame
+        // on an empty FIFO. The scheduler's big.LITTLE mask puts the SPU threads on the middle
+        // cores and leaves the prime core to RSX, and GETLLAR 0 lets an SPU polling an unchanged
+        // reservation wait in the OS instead of spinning on a core the PPU needs. Frames over 50 ms
+        // in 20 s of combat, two runs each, stock -> these (Retroid Pocket 6, Turnip, 11-04): ToD
+        // 109/69 -> 23/14, QfB 52/53 -> 22/27, Nexus 67/41 -> 7/10.
+        //
+        // This is the mask KEY_AFFINITY_OS took off the global default, where six busy SPU threads
+        // share four cores; these games measured better with it, so it is per title. Tested on the
+        // EU discs (BCES00052, BCES00301, BCES01908); the other serials are the same games.
+        // NPEA00106 and NPJA00033 are listed as Quest for Booty only in RPCS3's patch file.
+        // Contributed by k1r4ct (PR #226).
+        //
+        // Tools of Destruction (the next five) also gets Vertex Fetch Specialization (Video/Vulkan; off
+        // elsewhere): its heavy scenes draw about 7,000 times a frame, and the generic vertex shader
+        // decodes every attribute at run time in each draw. Specialized, the robots fight went from
+        // 12.6 to 21.9 FPS (Retroid Pocket 6, Turnip, 11-06).
+        //
+        // ToD also gets Early Submit Draw Threshold 1024 (Video/Vulkan; 0, off, elsewhere): its
+        // frames record thousands of draws, which the GPU otherwise gets only at the next flush.
+        // With vertex fetch specialization on, it took the robots fight from 21.9 to 25.7 FPS
+        // (Retroid Pocket 6, Turnip, 11-06); alone it gains nothing there.
+        // Contributed by k1r4ct (PR #232, PR #233).
+        //
+        // ToD also gets Fence Poll Completion Markers (Video/Vulkan; off elsewhere), for the reason
+        // given at Killzone 3 above. On that Turnip build the poll of early submit waited for the
+        // previous submit as well, instead of telling whether the GPU had finished it. Robots fight,
+        // off -> on: [to be measured on current master, alternated runs]. Contributed by k1r4ct (issue #281).
+        "BCES00052" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\nVideo:\n  Vulkan:\n    Vertex Fetch Specialization: true\n    Early Submit Draw Threshold: 1024\n    Fence Poll Completion Markers: true\n",
+        "BCUS98127" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\nVideo:\n  Vulkan:\n    Vertex Fetch Specialization: true\n    Early Submit Draw Threshold: 1024\n    Fence Poll Completion Markers: true\n",
+        "BCJS30014" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\nVideo:\n  Vulkan:\n    Vertex Fetch Specialization: true\n    Early Submit Draw Threshold: 1024\n    Fence Poll Completion Markers: true\n",
+        "NPEA00452" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\nVideo:\n  Vulkan:\n    Vertex Fetch Specialization: true\n    Early Submit Draw Threshold: 1024\n    Fence Poll Completion Markers: true\n",
+        "NPUA80965" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\nVideo:\n  Vulkan:\n    Vertex Fetch Specialization: true\n    Early Submit Draw Threshold: 1024\n    Fence Poll Completion Markers: true\n",
+        "BCES00301" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
+        "BCAS20052" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
+        "NPEA00088" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
+        "NPUA80145" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
+        "NPEA00106" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
+        "NPJA00033" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
+        "BCES01908" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
+        "BCES01949" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
+        "BCUS99245" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
+        "NPEA00457" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
+        "NPUA80908" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
+
+        // The Last of Us: Stub PPU Traps at 1 and SPU Cache off; Pause Game During SPU Compilation off.
+        //
+        // Its loading screen reaches thousands of SPU functions the first time. When each one compiled
+        // on the spot, its SPU stalled while the game kept waiting on it, and both failures on the Odin 3
+        // (11-09) came in such a burst. First boot, about 1,650 compiled in the 25 s before: a SPURS
+        // job wrote to address 0 and the main and sound threads crashed on overwritten pointers. Next
+        // boot, about 2,600 in 20 s: the main thread's countdown at 0x990abc (01.11) ran out and hit
+        // the game's assert trap. Pause Game During SPU Compilation held the whole game for every
+        // compile (11-09 to 11-10), which stopped both but froze the picture for seconds at a time.
+        // Since 11-10 new SPU code compiles in the background and runs in the interpreter meanwhile,
+        // which only works with the pause off, so it is written off here: "false" also outvotes the
+        // "true" an earlier build appended to this title's file, as the last occurrence wins. Stub
+        // Traps 1 is RPCS3's own answer to that assert on ARM (its wiki, for macOS): if a wait runs out
+        // anyway the game carries on, and the log says "PPU Trap: Stubbing".
+        //
+        // SPU Cache off, as for Blades of Time: every boot that built the saved SPU list first (14,116
+        // functions) stalled on a loading screen, file reads stopped, the SPUs idle and the main
+        // thread spinning, while boots that compiled as the game ran loaded through every time (Odin
+        // 3, 11-10, four boots each way, with and without the pause). Compiled code still comes from
+        // the SPU object cache as each function is first run, so later boots do not compile again.
+        "BCUS98174" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
+        "BCES01584" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
+        "BCES01585" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
+        "BCJS37010" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
+        "BCAS20270" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
+        "NPUA80960" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
+        "NPEA00435" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
+        "NPHA80243" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
+        "NPJA00096" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
+
+        // Blur: background SPU compiling, like every other title. Its splash video went black with it
+        // on (11-10) and played with the pause on instead (a test build), which pointed at the
+        // interpreter that runs new code meanwhile: it ignored SPU XFloat Accuracy (Blur runs Accurate)
+        // and its FI was off by a factor of two below 1.0. Both now match the compiled code. "false"
+        // outvotes the "true" that test build appended to this title's file, as the last occurrence wins.
+        "BLUS30295" to "Core:\n  Pause Game During SPU Compilation: false\n",
+
+        // Hatsune Miku: Project DIVA F 2nd: Accurate SPU DMA on. Off, the yellow cubes on the stage
+        // in the opening song draw with blue patches cut out of their texture, on MaliSX2 and on
+        // Arm's own driver alike; on, they draw whole, with no frame rate cost seen (G720, 12-07,
+        // found by slimpuggamer). Every disc and PSN release, and the demo.
+        "BLES02029" to "Core:\n  Accurate SPU DMA: true\n",
+        "BLUS31431" to "Core:\n  Accurate SPU DMA: true\n",
+        "BLJM61079" to "Core:\n  Accurate SPU DMA: true\n",
+        "BLAS50723" to "Core:\n  Accurate SPU DMA: true\n",
+        "NPEB02013" to "Core:\n  Accurate SPU DMA: true\n",
+        "NPUB31488" to "Core:\n  Accurate SPU DMA: true\n",
+        "NPJB00435" to "Core:\n  Accurate SPU DMA: true\n",
+        "NPHB00706" to "Core:\n  Accurate SPU DMA: true\n",
+        "NPJB90705" to "Core:\n  Accurate SPU DMA: true\n",
     )
 
     /**
@@ -286,20 +484,67 @@ object ConfigDatabase {
      */
     fun ensureLocalOverrides() = applyLocalOverrides()
 
-    private fun applyLocalOverrides() {
+    /** Held while the overrides are written: the app's start and a database refresh can both run it. */
+    private val overridesLock = Any()
+
+    private fun applyLocalOverrides(): Unit = synchronized(overridesLock) {
         val dir = liveDir().apply { mkdirs() }
 
         for ((serial, yaml) in LOCAL_OVERRIDES) {
             runCatching {
                 val file = File(dir, "$serial.yml")
                 val existing = if (file.isFile) file.readText() else ""
-                // Already applied. Checking for the override itself rather than for the setting's
-                // name, which skipped an override whenever the database set the same key, the one
-                // case it exists for.
-                if (existing.contains(yaml.trimEnd())) return@runCatching
-                file.writeText(if (existing.isBlank()) yaml else existing.trimEnd() + "\n" + yaml)
+                // Copies of this block from earlier starts come out first (issue #362). A start that
+                // found its values out of effect, after the file was edited by hand, appended it once
+                // more, so such a file gained a copy at every edit. Whole blocks only: a database
+                // section that begins with the same lines is left as it is.
+                val base = withoutBlock(existing, yaml)
+                // Already applied when every setting it makes is the one in effect, i.e. the last
+                // occurrence of its key, which is how the core reads the file. Looking for the
+                // override's own text instead missed a value switched BACK: The Last of Us went
+                // pause off, then a test build appended pause on, then pause off again, and the
+                // third block was already in the file above the second, so it was never appended
+                // and the test build's value stayed in effect. Per-game choices are not in this
+                // file (see writeUserKeys), so writing a value again overrides nothing of the user's.
+                val effective = parseEntries(base.lineSequence())
+                val applied = parseEntries(yaml.lineSequence()).all { (key, value) -> effective[key] == value }
+                val wanted = when {
+                    applied -> base
+                    base.isBlank() -> yaml
+                    else -> base.trimEnd() + "\n" + yaml
+                }
+                if (wanted != existing) file.writeText(wanted)
             }
         }
+    }
+
+    /**
+     * [text] without every top-level block that is [block] line for line (trailing spaces and line
+     * endings aside). A block is a line at column 0 and the indented or blank lines under it. The
+     * text comes back untouched when there is no such block.
+     */
+    private fun withoutBlock(text: String, block: String): String {
+        val want = block.lines().map { it.trimEnd() }.filter { it.isNotEmpty() }
+        if (want.isEmpty() || text.isEmpty()) return text
+
+        val lines = text.lines()
+        val kept = ArrayList<String>(lines.size)
+        var removed = false
+        var i = 0
+        while (i < lines.size) {
+            var j = i + 1
+            if (lines[i].isNotBlank() && !lines[i][0].isWhitespace()) {
+                while (j < lines.size && (lines[j].isBlank() || lines[j][0].isWhitespace())) j++
+            }
+            val run = lines.subList(i, j)
+            if (run.map { it.trimEnd() }.filter { it.isNotEmpty() } == want) {
+                removed = true
+            } else {
+                kept.addAll(run)
+            }
+            i = j
+        }
+        return if (removed) kept.joinToString("\n") else text
     }
 
     /** Drop denied settings from one title's YAML, keeping everything else intact. */
@@ -331,29 +576,57 @@ object ConfigDatabase {
         val file = File(directory(), "$title.yml")
         if (!file.isFile) return emptyList()
 
+        return runCatching { parseEntries(file.readLines().asSequence()).toList() }.getOrDefault(emptyList())
+    }
+
+    /**
+     * "Section@@Key" to value for YAML in this file's shape, in file order, the last
+     * occurrence of a key winning as it does in the core. Two spaces per level.
+     */
+    private fun parseEntries(lines: Sequence<String>): LinkedHashMap<String, String> {
         val out = LinkedHashMap<String, String>()
         val path = ArrayList<String>()
 
-        runCatching {
-            for (raw in file.readLines()) {
-                val line = raw.trimEnd()
-                val first = line.indexOfFirst { it != ' ' }
-                if (first < 0 || line[first] == '#') continue
-                val colon = line.indexOf(':', first)
-                if (colon < 0) continue
+        for (raw in lines) {
+            val line = raw.trimEnd()
+            val first = line.indexOfFirst { it != ' ' }
+            if (first < 0 || line[first] == '#') continue
+            val colon = line.indexOf(':', first)
+            if (colon < 0) continue
 
-                val indent = first / 2
-                while (path.size > indent) path.removeAt(path.size - 1)
-                path.add(line.substring(first, colon).trim())
+            val indent = first / 2
+            while (path.size > indent) path.removeAt(path.size - 1)
+            path.add(line.substring(first, colon).trim())
 
-                val value = line.substring(colon + 1).trim()
-                // A header opens a section instead of setting anything.
-                if (value.isNotEmpty()) out[path.joinToString("@@")] = value
-            }
+            val value = line.substring(colon + 1).trim()
+            // A header opens a section instead of setting anything.
+            if (value.isNotEmpty()) out[path.joinToString("@@")] = value
         }
 
-        return out.toList()
+        return out
     }
+
+    /**
+     * The database keys this title's own configuration owns: the core edits made for it in All
+     * Core Settings and, while a Display FPS Cap is set, the two frame-limit nodes that row writes.
+     *
+     * A cap is the user's choice like any core edit, so the database must not land a different
+     * limit over it at boot. Sly Cooper: Thieves in Time's entry sets Frame limit 60, and a 30 cap
+     * read 60 on every launch until the row was touched in game (issue #278). "Off" sets no cap of
+     * ARMSX3's own, so there the database's limit still applies.
+     *
+     * [fpsLimit] is the cap being applied when the caller has it (the boot push); otherwise this
+     * title's resolved settings are read.
+     */
+    fun ownedKeys(settingsKey: String?, fpsLimit: Int? = null): Set<String> {
+        val title = settingsKey?.trim().orEmpty()
+        if (title.isEmpty()) return emptySet()
+        val edits = runCatching { CoreSettingOverrides.load(SettingsScope.Game, title).keys }.getOrDefault(emptySet())
+        val cap = fpsLimit ?: runCatching { ConfigStore.resolveForGame(title).fpsLimit }.getOrDefault(0)
+        return if (cap != 0) edits + FRAME_LIMIT_KEYS else edits
+    }
+
+    private val FRAME_LIMIT_KEYS = setOf("Video@@Frame limit", "Video@@Second Frame Limit")
 
     /** Keys of a title's database entry the user switched off. */
     fun ignoredFor(serial: String?): Set<String> {
@@ -375,6 +648,14 @@ object ConfigDatabase {
     }
 
     private fun ignoreKey(serial: String) = "configDb.ignore.$serial"
+
+    /** Forget the database keys switched off for [serial], for the Info tab's Delete ARMSX3 data.
+     *  The withheld-keys file needs nothing: writeUserKeys rewrites it before every boot. */
+    fun forgetTitle(serial: String) {
+        val title = serial.trim()
+        if (title.isEmpty()) return
+        MainActivityRuntime.prefs.edit { remove(ignoreKey(title)) }
+    }
 
     /**
      * Tell the core which keys of this title's database entry not to apply.

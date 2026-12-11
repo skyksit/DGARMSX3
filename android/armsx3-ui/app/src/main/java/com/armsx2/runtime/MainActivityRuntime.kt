@@ -98,12 +98,6 @@ private const val STICK_DIGITAL_THRESHOLD = 0.5f
 // isDeliberateControllerMotion). Halfway, like a stick: well past resting noise. The pad itself
 // still reads a trigger from TRIGGER_DEAD up; this only decides when the touch controls hide.
 private const val TRIGGER_DIGITAL_THRESHOLD = 0.5f
-// Off-axis bleed gate for the RADIAL analog path (accumStickRadial): the minor axis is
-// dropped when it's below this fraction of the major axis, so a near-cardinal push on a
-// stick that isn't perfectly centered on the other axis doesn't leak a phantom second
-// direction ("up also presses right"). 0.15 ≈ snaps only ~<9° diagonals to the cardinal;
-// genuine diagonals (minor axis well above this) pass through untouched.
-private const val STICK_CROSS_GATE = 0.15f
 private const val UI_NAV_DEAD = 0.20f
 private const val UI_NAV_RELEASE_DEAD = 0.06f
 private const val UI_HAT_DEAD = 0.50f
@@ -807,6 +801,15 @@ open class MainActivityRuntime : ComponentActivity() {
                         // action that fixes it, which a rescan will also surface as a badge.
                         // Name the fix, not just the fault. A bare enum name reads as a crash
                         // for a failure the user can act on in one step.
+                        // From a disc image a DecryptionError is the disc key, never a licence: an
+                        // encrypted (Redump) image whose .dkey is missing, misnamed or another disc's.
+                        // Said on its own rather than after "Game failed to start: <reason>",
+                        // because Android 12 and later cut a text toast at two lines, which lost
+                        // the instruction; the log says which of the three it was.
+                        val discKeyMessage =
+                            if (reason == "DecryptionError" && m_szGamefile.substringBefore('?').lowercase().let { it.endsWith(".iso") || it.endsWith(".chd") || it.endsWith(".m3u") })
+                                "This disc is encrypted and needs its own .dkey, named like the ISO."
+                            else null
                         val hint = when (reason) {
                             "DecryptionError" ->
                                 ". It needs a .rap licence. Long-press the game and choose Install licence."
@@ -821,7 +824,7 @@ open class MainActivityRuntime : ComponentActivity() {
                             act.runOnUiThread {
                                 android.widget.Toast.makeText(
                                     act,
-                                    "Game failed to start: $reason$hint",
+                                    discKeyMessage ?: "Game failed to start: $reason$hint",
                                     android.widget.Toast.LENGTH_LONG,
                                 ).show()
                             }
@@ -2224,6 +2227,7 @@ open class MainActivityRuntime : ComponentActivity() {
 
         invoke {
             NativeApp.initializeOnce(applicationContext)
+            logPreviousExit()
 
             // Re-assert the pad device classes, AFTER the core is open and not before.
             //
@@ -2365,7 +2369,7 @@ open class MainActivityRuntime : ComponentActivity() {
         }
     }
 
-    fun sendKeyAction(p_action: KeyEventType, p_keycode_in: Int, port: Int = 0, fromController: Boolean = true) {
+    fun sendKeyAction(p_action: KeyEventType, p_keycode_in: Int, port: Int = 0, fromController: Boolean = true, pressure: Int? = null) {
         // Any physical gamepad key event implies the user is on a
         // controller — latch the on-screen touch controls hidden until a
         // screen press flips them back on. Idempotent. Not for the phone's own volume keys
@@ -2412,6 +2416,8 @@ open class MainActivityRuntime : ComponentActivity() {
                 // buttons while the modifier is held; 0 (full press) otherwise.
                 pad_force = com.armsx2.ui.touch.TouchControls.pressureRangeFor(p_keycode)
             }
+            // A DualShock 3 driven over USB says how hard each button is pressed (UsbPadInput).
+            if (pressure != null) pad_force = com.armsx2.input.UsbPadInput.pressureRange(pressure)
             // Track for the LIVE pressure modifier (see TouchControls.notePressureKeyState).
             com.armsx2.ui.touch.TouchControls.notePressureKeyState(port, p_keycode, true)
             NativeApp.setPadButtonForPort(port, p_keycode, pad_force, true)
@@ -2542,6 +2548,7 @@ open class MainActivityRuntime : ComponentActivity() {
         applyEmulationOrientation()
         com.armsx2.GridLabels.load()
         com.armsx2.EnglishTitles.load()
+        com.armsx2.CoverSource.load()
         com.armsx2.CustomNames.load()
         com.armsx2.HiddenGames.load()
         com.armsx2.AutoPlaylists.load()
@@ -3157,6 +3164,39 @@ open class MainActivityRuntime : ComponentActivity() {
         return event.keyCode
     }
 
+    /**
+     * Keys while the search keyboard is the system's ("Use system keyboard"). The key grid is not on
+     * screen then, a real text field is, but the grid's handler still took every key: Enter and the
+     * pad's A typed the hidden grid's highlighted key, and a keyboard's letters, Backspace and arrows
+     * never reached the field (issue #229). A keyboard's keys are now the field's, the pad keeps close
+     * and backspace, and the focus-moving keys are held so focus stays in the field.
+     *
+     * Ported from ARMSX2, contributed there by ygordreyer (ARMSX2 PR #873).
+     */
+    private fun dispatchSystemImeKeyEvent(event: KeyEvent): Boolean {
+        val kc = event.keyCode
+        val isController = event.isFromSource(InputDevice.SOURCE_GAMEPAD) ||
+            event.isFromSource(InputDevice.SOURCE_JOYSTICK)
+        if (kc != KeyEvent.KEYCODE_BACK && !isController) {
+            return when (kc) {
+                KeyEvent.KEYCODE_TAB, KeyEvent.KEYCODE_NAVIGATE_NEXT, KeyEvent.KEYCODE_NAVIGATE_PREVIOUS -> true
+                // Alt+Up/Down are the field's Home/End; plain Up/Down would only move focus.
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN ->
+                    if (event.isAltPressed) super.dispatchKeyEvent(event) else true
+                else -> super.dispatchKeyEvent(event)
+            }
+        }
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            when (kc) {
+                KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BACK ->
+                    com.armsx2.ui.home.LibraryKeyboard.close()
+                KeyEvent.KEYCODE_BUTTON_X -> com.armsx2.ui.home.LibraryKeyboard.backspace()
+            }
+        }
+        return true
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         // Before anything can consume it: whether the pad is driving the menus decides whether
         // selection highlights show at all.
@@ -3185,6 +3225,14 @@ open class MainActivityRuntime : ComponentActivity() {
                 KeyEvent.ACTION_DOWN -> heldKeys.add(kc)
                 KeyEvent.ACTION_UP -> heldKeys.remove(kc)
             }
+        }
+        // The pad does nothing while XMB mode powers down: XMB mode is already off behind the black
+        // and the intro, and the library there would take the presses (Cross would start the
+        // highlighted game). After the held-key bookkeeping above, so the release of the Cross that
+        // chose Exit still clears it. The phone's volume keys stay the system's.
+        if (com.armsx2.ui.xmb.XmbShutdown.running.value) {
+            if (isVolumeKey(kc)) return false
+            return true
         }
         // Track the active gamepad so PS2 rumble routes to its vibrator.
         if (event.isFromSource(InputDevice.SOURCE_GAMEPAD) ||
@@ -3351,6 +3399,22 @@ open class MainActivityRuntime : ComponentActivity() {
         if (com.armsx2.ui.home.LibraryKeyboard.visible.value) {
             // The phone's volume keys stay the system's, as they are with any modal up.
             if (isVolumeKey(kc)) return false
+            // "Use system keyboard": a text field instead of the grid, in XMB mode too.
+            if (com.armsx2.ui.home.LibraryKeyboard.useSystemIme.value) {
+                return dispatchSystemImeKeyEvent(event)
+            }
+            // Typing in XMB mode's field, on the phone's keyboard (after a touch on the field) or a
+            // real one: those keys are the field's. The pad keeps the key grid, and Back still closes.
+            val keyboard = com.armsx2.ui.home.LibraryKeyboard
+            if (keyboard.fieldShown.value && kc != KeyEvent.KEYCODE_BACK &&
+                !event.isFromSource(InputDevice.SOURCE_GAMEPAD) &&
+                !event.isFromSource(InputDevice.SOURCE_JOYSTICK) &&
+                (keyboard.typing.value ||
+                    (event.isPrintingKey && event.device?.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC))
+            ) {
+                keyboard.typing.value = true
+                return super.dispatchKeyEvent(event)
+            }
             if (event.action == KeyEvent.ACTION_DOWN) {
                 when (kc) {
                     KeyEvent.KEYCODE_DPAD_UP -> com.armsx2.ui.home.LibraryKeyboard.move(0, -1)
@@ -3366,6 +3430,8 @@ open class MainActivityRuntime : ComponentActivity() {
                         if (event.repeatCount == 0) com.armsx2.ui.home.LibraryKeyboard.pressKey(com.armsx2.ui.home.LibraryKeyboard.SPACE)
                     KeyEvent.KEYCODE_BUTTON_START ->
                         if (event.repeatCount == 0) com.armsx2.ui.home.LibraryKeyboard.pressKey(com.armsx2.ui.home.LibraryKeyboard.DONE)
+                    KeyEvent.KEYCODE_BUTTON_SELECT ->
+                        if (event.repeatCount == 0) com.armsx2.ui.home.LibraryKeyboard.pressKey(com.armsx2.ui.home.LibraryKeyboard.PASTE)
                     KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BACK ->
                         if (event.repeatCount == 0) com.armsx2.ui.home.LibraryKeyboard.close()
                 }
@@ -3641,6 +3707,12 @@ open class MainActivityRuntime : ComponentActivity() {
                 KeyEvent.KEYCODE_BUTTON_Y -> {
                     if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && nav.secondary()) return true
                 }
+                // L1, R1 and Square, for an XMB panel with a use for them (the music and video players)
+                KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_R1, KeyEvent.KEYCODE_BUTTON_X -> {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+                        com.armsx2.ui.xmb.XmbPanelKeys.press(kc)
+                    ) return true
+                }
             }
         }
         // Runtime: bound system hotkeys. Caught here so back-button bindings work
@@ -3764,6 +3836,41 @@ open class MainActivityRuntime : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    /** Buttons of a pad delivered over USB whose press reached the pad with a pressure, keyed
+     *  (deviceId << 32 | keyCode), and the (port, target) it went to: a pressure change while the
+     *  button stays held is sent as the same press again (updateUsbButtonPressure). Main thread. */
+    private val usbPressureTargets = HashMap<Long, Pair<Int, Int>>()
+
+    /**
+     * A DualShock 3 button's pressure changed while it stays held: the press is sent again with the
+     * new pressure. Continuous pressure has no key edge, so it never fires a hotkey, macro, turbo or
+     * menu action, only a plain gameplay press that is still mapped where it went.
+     */
+    fun updateUsbButtonPressure(deviceId: Int, keyCode: Int) {
+        if (eState.value != EmuState.RUNNING || controllerDrivesFrontend()) return
+        val key = (deviceId.toLong() shl 32) or (keyCode.toLong() and 0xffffffffL)
+        val (port, target) = usbPressureTargets[key] ?: return
+        if (com.armsx2.input.PadRouter.portForDevice(deviceId) != port ||
+            ControllerMappings.targetForPhysical(keyCode, port) != target ||
+            ControllerMappings.isTurboTarget(target, port) ||
+            com.armsx2.ui.touch.TouchControls.macroForPhysicalCode(keyCode) != null
+        ) return
+        val pressure = com.armsx2.input.UsbPadInput.pressureFor(deviceId, keyCode) ?: return
+        sendKeyAction(KeyEventType.KeyDown, target, port, pressure = pressure)
+    }
+
+    /** A pad delivered over USB went away: let go of the stick and D-pad state on its port too, as
+     *  its key releases may have come while a menu had the controller. */
+    fun releaseUsbPadInput(deviceId: Int) {
+        val port = com.armsx2.input.PadRouter.portForDevice(deviceId)
+        usbPressureTargets.keys.removeAll { (it shr 32).toInt() == deviceId }
+        if (port !in analogPrevSent.indices) return
+        analogPrevSent[port].keys.toList().forEach { NativeApp.setPadButtonForPort(port, it, 0, false) }
+        analogPrevSent[port].clear()
+        dpadOwnHeld[port].forEach { NativeApp.setPadButtonForPort(port, it, 0, false) }
+        dpadOwnHeld[port].clear()
+    }
+
     /** Route one gameplay key edge directly from Activity dispatch to the native pad. */
     private fun dispatchGameplayKey(event: KeyEvent): Boolean {
         if (eState.value != EmuState.RUNNING || controllerDrivesFrontend()) return false
@@ -3773,6 +3880,9 @@ open class MainActivityRuntime : ComponentActivity() {
             else -> return false
         }
         val physicalCode = event.keyCode
+        // Every edge ends the pressure updates of the press before it (updateUsbButtonPressure).
+        val usbKey = (event.deviceId.toLong() shl 32) or (physicalCode.toLong() and 0xffffffffL)
+        usbPressureTargets.remove(usbKey)
         if (physicalCode == KeyEvent.KEYCODE_UNKNOWN) return false
 
         // A trigger that reports BOTH ways gets written by both paths, and they fight.
@@ -3821,7 +3931,10 @@ open class MainActivityRuntime : ComponentActivity() {
         if (ControllerMappings.isTurboTarget(target, port)) {
             handleTurbo(physicalCode, type, target, port)
         } else {
-            sendKeyAction(type, target, port, fromController)
+            // A DualShock 3 on USB: the press carries how hard the button is pressed.
+            val pressure = com.armsx2.input.UsbPadInput.pressureFor(event.deviceId, physicalCode)
+            if (pressure != null && type == KeyEventType.KeyDown) usbPressureTargets[usbKey] = port to target
+            sendKeyAction(type, target, port, fromController, pressure)
         }
         return true
     }
@@ -4297,6 +4410,13 @@ open class MainActivityRuntime : ComponentActivity() {
             handleMemcardControllerMotion(ev)
             return true
         }
+        // A visualizer that reads the right stick (Valley's presets) gets it as well.
+        com.armsx2.ui.xmb.XmbVisualizerStick.handler?.let { stick ->
+            if (ev.isFromSource(InputDevice.SOURCE_JOYSTICK) || ev.isFromSource(InputDevice.SOURCE_GAMEPAD)) {
+                val (rx, ry) = rightStickAxes(ev.deviceId)
+                stick(ev.getAxisValue(rx), ev.getAxisValue(ry))
+            }
+        }
         if (controllerDrivesFrontend() && handleControllerUiMotion(ev)) {
             return true
         }
@@ -4636,6 +4756,10 @@ open class MainActivityRuntime : ComponentActivity() {
         // Mirror the key-event routing priority so the analog stick drives every
         // surface the D-pad does.
         when {
+            // Leaving XMB mode: nothing moves in the library behind the black and the intro (the
+            // key path holds the pad the same way). The held direction's repeat stops as usual on
+            // release, since the motion itself is still read.
+            com.armsx2.ui.xmb.XmbShutdown.running.value -> {}
             com.armsx2.ui.home.LibraryKeyboard.visible.value -> {
                 // Controller search keyboard owns the stick/HAT/D-pad while it's up
                 // (this is the RP6 path — its D-pad arrives here as a HAT axis).
@@ -4844,6 +4968,8 @@ open class MainActivityRuntime : ComponentActivity() {
     }
 
     private fun handleControllerUiScroll(velocityY: Float) {
+        // Nor does the right stick scroll it while XMB mode powers down (see fireNavMove).
+        if (com.armsx2.ui.xmb.XmbShutdown.running.value) return
         if (WindowImpl.overlayVisible.value) {
             com.armsx2.ui.settings.SettingsControllerNav.setScrollVelocity(velocityY)
         } else if (com.armsx2.ui.home.HomeInputController.active()) {
@@ -5016,33 +5142,9 @@ open class MainActivityRuntime : ComponentActivity() {
      *  (exponential response curve) to a post-deadzone magnitude in [0,1]. accel 0
      *  = linear; higher = finer control near center, faster toward full tilt. Only
      *  shapes real analog output (native passthrough + CUSTOM analog targets). */
-    private fun shapeStickMag(m: Float, left: Boolean): Float {
-        val dz = ControllerMappings.stickDeadzone(left)
-        if (m <= dz) return 0f
-        // Re-normalize the window [dz, 1-outer] to [0, 1] so output ramps smoothly
-        // from 0 past the inner deadzone (no jump), and reaches FULL at (1-outer) —
-        // the outer/anti-deadzone lets a short-throw stick that can't physically
-        // reach its corners still hit 100%. Then apply the accel curve + sensitivity.
-        // ALL feel tunables are PER-STICK now (left/right independent).
-        val outer = ControllerMappings.stickOuterDeadzone(left)
-        val hi = (1f - outer).coerceAtLeast(dz + 0.01f) // upper edge; guard hi > dz
-        val t = ((m - dz) / (hi - dz)).coerceIn(0f, 1f)
-        val accel = ControllerMappings.stickAcceleration(left)
-        // Acceleration + the response-curve preset compose into one exponent (both reshape
-        // magnitude; exp==1 = linear = unchanged).
-        val exp = 1f + accel + ControllerMappings.stickCurveGamma(left)
-        val curved =
-            if (exp != 1f) Math.pow(t.toDouble(), exp.toDouble()).toFloat()
-            else t
-        val out = (curved * ControllerMappings.stickSensitivity(left)).coerceIn(0f, 1f)
-        // Anti-deadzone (output floor): lift ANY non-zero output up to start at the floor,
-        // so a game with its own large stick deadzone responds the instant the stick moves
-        // and the rest of the travel maps proportionally above it (no dead bottom, no jump).
-        // True center (out == 0) stays 0. 0 floor = unchanged behaviour.
-        if (out <= 0f) return 0f
-        val anti = ControllerMappings.stickAntiDeadzone(left)
-        return if (anti > 0f) (anti + out * (1f - anti)).coerceIn(0f, 1f) else out
-    }
+    // The shaping lives in ControllerMappings so the on-screen sticks share it exactly.
+    private fun shapeStickMag(m: Float, left: Boolean): Float =
+        ControllerMappings.shapeStickMagnitude(m, left)
 
     // ---- Analog-code merge layer (native codes 110-123) --------------------
     // Several writers can drive the SAME PS2 stick direction in one motion event:
@@ -5126,36 +5228,16 @@ open class MainActivityRuntime : ComponentActivity() {
      *  stick's radial magnitude (not per-axis), so diagonals shape identically to
      *  cardinals — a per-axis deadzone was a "square" zone that ate diagonals.
      *  Direction is preserved exactly; only the magnitude is reshaped. */
+    private val stickShapeOut = FloatArray(2)
+
     private fun accumStickRadial(vx: Float, vy: Float, left: Boolean,
                                  aXPos: Int, aXNeg: Int, aYPos: Int, aYNeg: Int) {
-        // Off-axis BLEED gate (fixes the "push up also presses right" regression). Moving
-        // the deadzone from per-axis to radial (above) stopped diagonals being eaten, but
-        // the old per-axis zone was also silently cleaning up small perpendicular values —
-        // so a near-cardinal push on a stick that doesn't sit perfectly centered on the
-        // other axis now leaks that value through. Restore the cleanup WITHOUT the square
-        // zone: drop the minor axis only when it's a small fraction of the major one. That
-        // snaps just very shallow (~<9°) diagonals to the cardinal; genuine diagonals (minor
-        // axis well above STICK_CROSS_GATE of the major) are untouched, so 8-way is intact.
-        var gx = vx
-        var gy = vy
-        val ax = abs(gx)
-        val ay = abs(gy)
-        if (ax >= ay) { if (ay < ax * STICK_CROSS_GATE) gy = 0f }
-        else { if (ax < ay * STICK_CROSS_GATE) gx = 0f }
-        // Magnitude from the RAW vector: the snap only chooses the direction. Measured after it, a
-        // near-straight push lost the dropped axis's share and fell short of full tilt.
-        val mag = kotlin.math.hypot(vx, vy)
-        if (mag <= 0f) return
-        val shaped = shapeStickMag(mag.coerceAtMost(1f), left)
-        // Dividing by the magnitude caps a full diagonal at the unit circle: 0.707 per axis, which
-        // is what a circular-gated DualShock 3 really sends. Games that deadzone each axis on its
-        // own then ignore diagonals almost entirely. Dividing by the LARGER axis instead expands
-        // to the square, so a full diagonal reaches 1.0 on both. Same result on the cardinals.
-        val denom = if (ControllerMappings.stickSquareGate(left)) kotlin.math.max(abs(gx), abs(gy))
-            else kotlin.math.hypot(gx, gy)
-        val scale = if (denom > 0f) shaped / denom else 0f
-        val ox = gx * scale
-        val oy = gy * scale
+        // Bleed gate, radial shaping and Full Diagonal Range, shared with the on-screen sticks
+        // (ControllerMappings.shapeStickVector). Main looper only: motion events and the gyro
+        // callback both run there, so one scratch array is enough.
+        ControllerMappings.shapeStickVector(vx, vy, left, stickShapeOut)
+        val ox = stickShapeOut[0]
+        val oy = stickShapeOut[1]
         if (ox > 0f) accumAnalog(aXPos, ox) else if (ox < 0f) accumAnalog(aXNeg, -ox)
         if (oy > 0f) accumAnalog(aYPos, oy) else if (oy < 0f) accumAnalog(aYNeg, -oy)
     }
@@ -5507,6 +5589,8 @@ open class MainActivityRuntime : ComponentActivity() {
      *  binder call and motion events arrive far too often to query per event, hence the cache. */
     private val axisPresenceCache = HashMap<Long, Boolean>()
     private fun deviceHasAxis(deviceId: Int, axis: Int): Boolean {
+        // A pad delivered over USB has no InputDevice to ask: it says which axes it sends.
+        com.armsx2.input.UsbPadInput.hasAxis(deviceId, axis)?.let { return it }
         if (axis < 0) return false
         return axisPresenceCache.getOrPut((deviceId.toLong() shl 32) or (axis.toLong() and 0xffffffffL)) {
             runCatching { InputDevice.getDevice(deviceId)?.getMotionRange(axis) }.getOrNull() != null
@@ -5625,7 +5709,113 @@ open class MainActivityRuntime : ComponentActivity() {
         }
     }
 
+    // The app's side of its own lifecycle, written to ARMSX3.log. A tester's game kept closing to
+    // the home screen, and the log showed only Android removing the surface and our shutdown after
+    // it, so it could not say why. Now it records whether Android paused, stopped or finished the
+    // activity, Home or Recents, a system window taking focus, Android's memory warnings, who
+    // called finish(), and at the next start how Android says the previous run ended. Before the
+    // core is loaded a line is dropped.
+    private fun logLifecycle(event: String) {
+        runCatching { com.armsx3.core.ARMSX3.instance.logAndroid("app: $event") }
+    }
+
+    /** Where a finish came from: the first frames past this class's own finish overrides. */
+    private fun finishCaller(): String =
+        Throwable().stackTrace.drop(2).take(3)
+            .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+
+    override fun finish() {
+        logLifecycle("finish() called from ${finishCaller()}")
+        super.finish()
+    }
+
+    override fun finishAndRemoveTask() {
+        logLifecycle("finishAndRemoveTask() called from ${finishCaller()}")
+        super.finishAndRemoveTask()
+    }
+
+    override fun onUserLeaveHint() {
+        // Android's own hint, before onPause, that the user pressed Home or Recents
+        logLifecycle("the user is leaving the app (Home or Recents)")
+        super.onUserLeaveHint()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        logLifecycle(
+            if (hasFocus) "window has focus again"
+            else "window lost focus (a dialog, the notification shade or another window is on top)",
+        )
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // ComponentCallbacks2.TRIM_MEMORY_* by value: several are deprecated, all are still sent
+        val name = when (level) {
+            5 -> "running moderate"
+            10 -> "running low"
+            15 -> "running critical"
+            20 -> "UI hidden"
+            40 -> "background"
+            60 -> "moderate"
+            80 -> "complete"
+            else -> "level"
+        }
+        logLifecycle("Android memory warning: $name ($level)")
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        logLifecycle("Android says memory is low (onLowMemory)")
+    }
+
+    /** Once per process: an activity recreated by a configuration change starts the core again. */
+    private object PreviousExit {
+        @Volatile var logged = false
+    }
+
+    /** How the previous run of the app ended, as Android recorded it. Once the core is up. */
+    private fun logPreviousExit() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || PreviousExit.logged) return
+        PreviousExit.logged = true
+        runCatching {
+            val info = getSystemService(android.app.ActivityManager::class.java)
+                ?.getHistoricalProcessExitReasons(packageName, 0, 1)?.firstOrNull() ?: return
+            // ApplicationExitInfo.REASON_* by value: the last three need a newer SDK than the floor
+            val reason = when (info.reason) {
+                1 -> "the app exited by itself"
+                2 -> "killed by signal ${info.status}"
+                3 -> "killed by Android for low memory"
+                4 -> "crashed (Java)"
+                5 -> "crashed (native)"
+                6 -> "not responding (ANR)"
+                7 -> "failed to start"
+                8 -> "a permission changed"
+                9 -> "excessive resource use"
+                10 -> "the user removed it (Recents or force stop)"
+                11 -> "the user stopped it"
+                12 -> "a process it depends on died"
+                13 -> "other"
+                14 -> "frozen by Android"
+                15 -> "its package state changed"
+                16 -> "it was updated"
+                else -> "unknown"
+            }
+            val at = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                .format(java.util.Date(info.timestamp))
+            logLifecycle(
+                "the previous run ended $at: $reason (reason ${info.reason}, status ${info.status}, " +
+                    "importance ${info.importance}, pss ${info.pss / 1024} MB, rss ${info.rss / 1024} MB)" +
+                    (info.description?.let { ", Android says \"$it\"" } ?: ""),
+            )
+        }
+    }
+
     override fun onPause() {
+        logLifecycle(
+            "paused, finishing=$isFinishing, screen on=" +
+                (getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager)?.isInteractive,
+        )
         // Take the second-display panel down with the app. A Presentation is not torn down by the
         // activity stopping, so it otherwise stayed on the external screen while the user was off
         // doing something else (reported).
@@ -5685,6 +5875,7 @@ open class MainActivityRuntime : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        logLifecycle("started")
         runCatching { NativeApp.setAppBackgrounded(false) }
         com.armsx2.DiscordPresence.setForeground(true)
         com.armsx2.input.MicDevices.watch(applicationContext)
@@ -5697,6 +5888,11 @@ open class MainActivityRuntime : ComponentActivity() {
                 if (eState.value != EmuState.STOPPED) {
                     if (gameError.isNotBlank()) com.armsx2.ui.emulation.GameErrorNotice.show(gameError)
 
+                    // Some of the game's graphics failed on Qualcomm's own driver: suggest Turnip
+                    if (withContext(Dispatchers.IO) { com.armsx3.Rpcs3Bridge.takeDriverHint() }) {
+                        com.armsx2.ui.emulation.GameErrorNotice.showDriverHint()
+                    }
+
                     // Off the main thread: peek_instance waits out a client being torn down
                     val invites = withContext(Dispatchers.IO) {
                         if (com.armsx3.Rpcs3Bridge.rpcnSignedIn()) com.armsx3.Rpcs3Bridge.rpcnGetInvites() else null
@@ -5707,6 +5903,14 @@ open class MainActivityRuntime : ComponentActivity() {
                         val parsed = com.armsx2.ui.settings.parseRpcnInvites(invites)
                         com.armsx2.ui.friends.RpcnInviteNotice.update(parsed)
                         com.armsx2.ui.xmb.XmbRpcn.invites.value = parsed
+
+                        // A friend request, told in XMB mode as the console tells it (XmbNotices)
+                        if (com.armsx2.ui.xmb.XmbMode.active.value) {
+                            val friends = com.armsx2.ui.settings.parseRpcnFriends(
+                                withContext(Dispatchers.IO) { com.armsx3.Rpcs3Bridge.rpcnGetFriends() },
+                            )
+                            if (friends.signedIn) com.armsx2.ui.friends.RpcnRequestNotice.update(friends.received)
+                        }
                     }
                 } else {
                     com.armsx2.ui.friends.RpcnInviteNotice.reset()
@@ -5718,6 +5922,7 @@ open class MainActivityRuntime : ComponentActivity() {
     }
 
     override fun onStop() {
+        logLifecycle("stopped, finishing=$isFinishing")
         onlineSessionWatch?.cancel()
         onlineSessionWatch = null
         runCatching { NativeApp.setAppBackgrounded(true) }
@@ -5727,6 +5932,7 @@ open class MainActivityRuntime : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        logLifecycle("resumed")
         runCatching { com.armsx2.SecondScreen.setForeground(applicationContext, true) }
         // Woke from a real sleep (paired with the onPause sleep chime): play the wake chime + a brief
         // top-left "Welcome Back!". A plain background return never set wasAsleep, so this only fires
@@ -5768,6 +5974,7 @@ open class MainActivityRuntime : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        logLifecycle("destroyed, finishing=$isFinishing, changing configuration=${isChangingConfigurations()}")
         getSystemService(android.hardware.input.InputManager::class.java)
             ?.unregisterInputDeviceListener(inputDeviceListener)
         // On a CONFIGURATION-driven recreate (e.g. Samsung DeX moving the activity to

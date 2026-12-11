@@ -5,6 +5,10 @@
 #include "pipeline_binding_table.h"
 #include "memory.h"
 
+#ifdef __APPLE__
+#include <chrono>
+#include <mutex>
+#endif
 #include <util/atomic.hpp>
 
 #include <string>
@@ -75,9 +79,10 @@ namespace vk
 	{
 		VkInstance parent = VK_NULL_HANDLE;
 		VkPhysicalDevice dev = VK_NULL_HANDLE;
-		VkPhysicalDeviceProperties props;
-		VkPhysicalDeviceFeatures features;
-		VkPhysicalDeviceMemoryProperties memory_properties;
+		VkPhysicalDeviceProperties props{};
+		VkPhysicalDeviceFeatures features{};
+		VkPhysicalDeviceMemoryProperties memory_properties{};
+		VkPhysicalDeviceVulkan12Properties props12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
 		std::vector<VkQueueFamilyProperties> queue_props;
 
 		mutable std::unordered_map<VkFormat, VkFormatProperties> format_properties;
@@ -111,6 +116,17 @@ namespace vk
 			bool extended_dynamic_state = false;
 			bool framebuffer_loops = false;
 			bool memory_budget = false;
+
+			// bmdhacks' MaliSX2 driver (open-source Vulkan for Mali), told apart from Arm's own blob,
+			// whose identity it reports (vendor 0x13B5, ARM_PROPRIETARY, r44p1), by "malisx2" in
+			// driverInfo. Only rules written for Arm's blob need it; it is ARM_MALI everywhere else.
+			bool malisx2 = false;
+			// VK_EXT_rasterization_order_attachment_access, colour reads, used on MaliSX2 only: a draw
+			// that reads its own colour target as an input attachment (programmable blending) sees
+			// every earlier fragment at that pixel without a barrier. On MaliSX2 each in-pass barrier
+			// is a fullscreen draw of its own on arch 9 and later, and this is what ARMSX2 runs there.
+			bool rasterization_order_color = false;
+			bool store_op_none = false;             // VK_EXT_load_store_op_none, used on MaliSX2 only
 			bool shader_stencil_export = false;
 			bool surface_capabilities_2 = false;
 			bool synchronization_2 = false;
@@ -127,6 +143,13 @@ namespace vk
 			// the latch-without-enable shape that produced a null-function-pointer crash elsewhere
 			// in this header. Keep the probe and the request together.
 			bool external_memory_ahb = false;
+			// ZeroFG's handoff (ZeroFG/VKZeroFG.h) also signals sync files; the rest of what it needs
+			// (the two above, synchronization2) the device already asks for.
+			bool external_semaphore_fd = false;
+#ifdef __APPLE__
+			// ZeroFG's handoff on MoltenVK shares Metal textures and shared events instead.
+			bool metal_objects = false;
+#endif
 
 			// What the Lossless Scaling shaders themselves need, independent of how the images
 			// are shared. Eden gates on exactly these two; see the note in device.cpp.
@@ -136,7 +159,9 @@ namespace vk
 			bool texture_compression_bc = false;
 			bool portability = false;
 			bool provoking_vertex_last = false;
+			bool provoking_vertex_per_pipeline = false;
 			bool shader_draw_parameters = false;
+			bool shader_denorm_preserve_f32 = false;
 		} optional_features_support;
 
 		friend class render_device;
@@ -201,10 +226,16 @@ namespace vk
 		// WHICH pipelines a title needs, this one makes each one cheap to create.
 		VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
 		mutable usz m_pipeline_cache_saved_size = 0;
+#ifdef __APPLE__
+		mutable std::mutex m_pipeline_cache_save_lock;
+		mutable std::chrono::steady_clock::time_point m_pipeline_cache_save_time{};
+#endif
 
 		std::string get_pipeline_cache_path() const;
 		void load_pipeline_cache();
+#ifndef __APPLE__
 		void save_pipeline_cache() const;
+#endif
 		void save_and_destroy_pipeline_cache();
 
 		VkQueue m_graphics_queue = VK_NULL_HANDLE;
@@ -244,6 +275,16 @@ namespace vk
 		// the spec only requires external synchronisation on a cache created with
 		// VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT_EXT, which this is not.
 		VkPipelineCache get_pipeline_cache() const { return m_pipeline_cache; }
+#ifdef __APPLE__
+		// The RSX thread saves during play, at most once per min_interval; teardown saves with none.
+		void save_pipeline_cache(std::chrono::steady_clock::duration min_interval = {}) const;
+#endif
+
+		// Writes the driver pipeline cache to disk now if it grew since the last write. The
+		// cache is otherwise only written when the device is destroyed, which an Android
+		// process killed from the background never reaches. RSX thread only.
+		void flush_pipeline_cache() const { save_pipeline_cache(); }
+
 		const gpu_shader_types_support& get_shader_types_support() const { return pgpu->shader_types_support; }
 		const custom_border_color_features& get_custom_border_color_support() const { return pgpu->custom_border_color_support; }
 		bool get_unsized_array_support() const { return pgpu->unsized_array_support; }
@@ -290,6 +331,7 @@ namespace vk
 
 		bool get_shader_stencil_export_support() const { return pgpu->optional_features_support.shader_stencil_export; }
 		bool get_depth_bounds_support() const { return pgpu->features.depthBounds != VK_FALSE; }
+		bool get_depth_clamp_support() const { return pgpu->features.depthClamp != VK_FALSE; }
 		bool get_alpha_to_one_support() const { return pgpu->features.alphaToOne != VK_FALSE; }
 		bool get_anisotropic_filtering_support() const { return pgpu->features.samplerAnisotropy != VK_FALSE; }
 		bool get_wide_lines_support() const { return pgpu->features.wideLines != VK_FALSE; }
@@ -312,12 +354,17 @@ namespace vk
 		bool get_surface_capabilities_2_support() const { return pgpu->optional_features_support.surface_capabilities_2; }
 		bool get_debug_utils_support() const;
 		bool get_framebuffer_loops_support() const { return pgpu->optional_features_support.framebuffer_loops; }
+		bool get_malisx2() const { return pgpu->optional_features_support.malisx2; }
+		bool get_rasterization_order_color_support() const { return pgpu->optional_features_support.rasterization_order_color; }
+		bool get_store_op_none_support() const { return pgpu->optional_features_support.store_op_none; }
 		bool get_barycoords_support() const { return pgpu->optional_features_support.barycentric_coords; }
 		bool get_synchronization2_support() const { return pgpu->optional_features_support.synchronization_2; }
 		bool get_extended_device_fault_support() const { return pgpu->optional_features_support.extended_device_fault; }
 		bool get_texture_compression_bc_support() const { return pgpu->optional_features_support.texture_compression_bc; }
 		bool get_provoking_vertex_last_support() const { return pgpu->optional_features_support.provoking_vertex_last; }
+		bool get_provoking_vertex_per_pipeline_support() const { return pgpu->optional_features_support.provoking_vertex_per_pipeline; }
 		bool get_shader_draw_parameters_support() const { return pgpu->optional_features_support.shader_draw_parameters; }
+		bool get_shader_denorm_preserve_f32_support() const { return pgpu->optional_features_support.shader_denorm_preserve_f32; }
 
 		u64 get_descriptor_update_after_bind_support() const { return pgpu->descriptor_indexing_support.update_after_bind_mask; }
 		u32 get_descriptor_max_draw_calls() const { return pgpu->descriptor_max_draw_calls; }

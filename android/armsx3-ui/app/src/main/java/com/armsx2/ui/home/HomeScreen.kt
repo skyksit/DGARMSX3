@@ -40,6 +40,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -136,6 +137,9 @@ import com.armsx2.ui.common.SectionTitle
 import com.armsx2.ui.common.StatusChip
 import com.armsx2.ui.settings.controllerFocusable
 import kotlin.math.abs
+
+/** How far the bottom toolbar (and the search pinned above it) stands off the bottom edge. */
+private val BottomBarLift = 12.dp
 
 private val LocalCustomCoverMap = staticCompositionLocalOf<Map<String, java.io.File>> { emptyMap() }
 
@@ -267,6 +271,7 @@ fun HomeScreen(
 
     CompositionLocalProvider(LocalCustomCoverMap provides customCoverMap) {
     ArmsBackdrop(
+        ignoreIme = com.armsx2.ui.xmb.XmbMode.active.value,
         // Full-bleed wallpaper: the library image + readability scrim, drawn edge-to-edge
         // (behind the gesture bar) so it never leaves an exposed strip at the bottom —
         // that strip was the "blue bar" in landscape.
@@ -302,14 +307,20 @@ fun HomeScreen(
             // XMB mode: the XMB in place of the library. This screen's menus and dialogs stay, so a
             // game's Triangle menu there is the same one the library opens.
             if (com.armsx2.ui.xmb.XmbMode.active.value) {
-                com.armsx2.ui.xmb.XmbHome(
-                    state = state,
-                    viewModel = viewModel,
-                    onGameMenu = { game ->
-                        menuFromPad = com.armsx2.ui.common.PadInput.active.value
-                        menuGame = game
-                    },
-                )
+                // The console's own layout: left to right in any language, as the XMB draws its
+                // columns and text at the console's places.
+                androidx.compose.runtime.CompositionLocalProvider(
+                    androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr,
+                ) {
+                    com.armsx2.ui.xmb.XmbHome(
+                        state = state,
+                        viewModel = viewModel,
+                        onGameMenu = { game ->
+                            menuFromPad = com.armsx2.ui.common.PadInput.active.value
+                            menuGame = game
+                        },
+                    )
+                }
                 return@BoxWithConstraints
             }
             val compact = maxWidth < 600.dp
@@ -578,6 +589,20 @@ fun HomeScreen(
                     }
                 }
             }
+            val librarySearch: @Composable (Modifier) -> Unit = { modifier ->
+                SearchField(
+                    value = state.query,
+                    onClick = { LibraryKeyboard.open(viewModel.state.value.query, viewModel::setQuery, searchPlaceholder) },
+                    placeholder = searchPlaceholder,
+                    modifier = modifier,
+                    selected = HomeInputController.zone.value == HomeZone.Search && com.armsx2.ui.common.PadInput.active.value,
+                    onClear = if (state.query.isNotEmpty()) { { viewModel.setQuery("") } } else null,
+                )
+            }
+            // With the toolbar at the bottom, the search field sits just above it instead of
+            // scrolling away with the top of the grid, and the pair stands a little off the
+            // bottom edge, nearer the thumb.
+            val searchPinned = toolbarBottom && state.initialized && showSearch
             LazyVerticalGrid(
                 columns = columns,
                 state = gridState,
@@ -586,7 +611,9 @@ fun HomeScreen(
                     start = 8.dp + cutout.calculateStartPadding(ld),
                     end = 8.dp + cutout.calculateEndPadding(ld),
                     top = if (toolbarBottom) statusBarTop + 8.dp else 0.dp,
-                    bottom = if (toolbarBottom) navBarBottom + 72.dp else 16.dp,
+                    bottom = if (toolbarBottom) {
+                        navBarBottom + 72.dp + BottomBarLift + if (searchPinned) 64.dp else 0.dp
+                    } else 16.dp,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(9.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -594,16 +621,8 @@ fun HomeScreen(
                 if (!toolbarBottom) {
                     item(span = { GridItemSpan(maxLineSpan) }) { libraryToolbar(false) }
                 }
-                if (state.initialized && showSearch) {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        SearchField(
-                            value = state.query,
-                            onClick = { LibraryKeyboard.open(viewModel.state.value.query, viewModel::setQuery, searchPlaceholder) },
-                            placeholder = searchPlaceholder,
-                            modifier = Modifier.fillMaxWidth(),
-                            selected = HomeInputController.zone.value == HomeZone.Search && com.armsx2.ui.common.PadInput.active.value,
-                        )
-                    }
+                if (state.initialized && showSearch && !toolbarBottom) {
+                    item(span = { GridItemSpan(maxLineSpan) }) { librarySearch(Modifier.fillMaxWidth()) }
                 }
 
                 if (shownRecents.isNotEmpty()) {
@@ -852,15 +871,18 @@ fun HomeScreen(
             // grid's contentPadding gives the top bar (8dp + display cutout); otherwise
             // the bottom bar spans edge-to-edge and reads wider than the top.
             if (toolbarBottom) {
-                Box(
+                Column(
                     Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(
                             start = 8.dp + cutout.calculateStartPadding(ld),
                             end = 8.dp + cutout.calculateEndPadding(ld),
+                            bottom = BottomBarLift,
                         ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (searchPinned) librarySearch(Modifier.fillMaxWidth())
                     libraryToolbar(true)
                 }
             }
@@ -1248,6 +1270,9 @@ fun HomeScreen(
             },
         )
     }
+    if (com.armsx2.CoverSource.editing.value) {
+        CoverSourceSheet(onDismiss = { com.armsx2.CoverSource.editing.value = false })
+    }
 
     // Pick the active category. A sheet, not a DropdownMenu, so it stays controller-navigable.
     // Long-press a row to rename or delete it -- there is no separate management screen.
@@ -1418,8 +1443,8 @@ private fun GameMenuAction(glyph: String, label: String, modifier: Modifier = Mo
 
 /**
  * The library's background as the library draws it, under its scrim: by default the XMB wave, or
- * Flurry or another saver; otherwise the user's picture, a PS3 theme's slideshow, or a theme's
- * scene played live over its still.
+ * one solid colour, or Flurry or another saver; otherwise the user's picture, a PS3 theme's
+ * slideshow, or a theme's scene played live over its still.
  */
 @Composable
 internal fun LibraryBackdrop() {
@@ -1435,6 +1460,8 @@ internal fun LibraryBackdrop() {
             // began the wave again.
             val booting = com.armsx2.ui.xmb.XmbMode.booting.value
             when {
+                // The XMB's colour with no wave over it.
+                !booting && LibraryBackground.solid.value -> LibrarySolidBackground(Modifier.fillMaxSize())
                 !booting && LibraryBackground.flurry.value -> SaverBackdrop()
                 !booting && LibraryBackground.animated2D.value -> LibraryWaveBackground(Modifier.fillMaxSize())
                 else -> XmbWave()
@@ -1454,7 +1481,10 @@ internal fun LibraryBackdrop() {
         // finally get an animated, recolourable backdrop instead of the old fixed GIF. The
         // bundled still is the cheap floor shown during GL startup (and, once the wave is up,
         // sits hidden behind it). Custom backgrounds below override all of this.
-        if (LibraryBackground.flurry.value) {
+        if (LibraryBackground.solid.value) {
+            // One plain colour, nothing moving (ARMSX2 issue #1094).
+            LibrarySolidBackground(Modifier.fillMaxSize())
+        } else if (LibraryBackground.flurry.value) {
             SaverBackdrop()
         } else if (LibraryBackground.animated2D.value) {
             // User opted into the lightweight 2D animated wave everywhere (#Luminz) — the same
@@ -1496,12 +1526,31 @@ private fun SaverBackdrop() {
     }
 }
 
-/** The live XMB wave, over the bundled still while GL starts, or the 2D wave when GL cannot. */
+/** The live XMB wave, over the colours of its first frame while GL starts, or the 2D wave when GL cannot. */
 @Composable
 private fun XmbWave() {
     var xmbGlState by remember { mutableStateOf<Boolean?>(null) } // null=starting, true=up, false=failed
+    val floor = waveFloor()
     if (xmbGlState == false) {
         LibraryWaveBackground(Modifier.fillMaxSize())
+    } else if (floor != null) {
+        // The bundled still is the built-in blue wave, and under a wave in other colours it flashed
+        // up each time a wave view started again: XMB mode back from a game, the screensaver coming
+        // and going. A CSS angle, 0 up and clockwise, over the screen's projection onto it, as
+        // XmbOriginalColors.shaderDirection gives the wave.
+        Canvas(Modifier.fillMaxSize()) {
+            val a = Math.toRadians(floor.angleDeg.toDouble())
+            val dx = kotlin.math.sin(a).toFloat()
+            val dy = -kotlin.math.cos(a).toFloat()
+            val half = (kotlin.math.abs(size.width * dx) + kotlin.math.abs(size.height * dy)) / 2f
+            drawRect(
+                Brush.linearGradient(
+                    listOf(floor.top, floor.bottom),
+                    start = androidx.compose.ui.geometry.Offset(center.x - dx * half, center.y - dy * half),
+                    end = androidx.compose.ui.geometry.Offset(center.x + dx * half, center.y + dy * half),
+                ),
+            )
+        }
     } else {
         Image(
             painter = painterResource(R.drawable.library_bg_xmb),
@@ -1514,6 +1563,37 @@ private fun XmbWave() {
         factory = { XmbGlView(it).apply { onGlStatus = { ok -> xmbGlState = ok } } },
         modifier = Modifier.fillMaxSize(),
     )
+}
+
+private class WaveFloor(val top: Color, val bottom: Color, val angleDeg: Float)
+
+/**
+ * What XmbGlView's background draws in its first frame, chosen as it chooses: the month's gradient
+ * at its angle (XMB mode or the Monthly setting; from black while XMB mode's boot brings the colour
+ * up), the RGB cycle at its first hue (each view's clock starts at 0), or the picked colour straight
+ * down. Null for the built-in colours, which the bundled still shows.
+ */
+private fun waveFloor(): WaveFloor? {
+    val colors = com.armsx2.ui.theme.LibraryBackgroundColorPreferences
+    fun rgb(c: FloatArray, scale: Float = 1f) =
+        Color((c[0] * scale).coerceIn(0f, 1f), (c[1] * scale).coerceIn(0f, 1f), (c[2] * scale).coerceIn(0f, 1f))
+    return when {
+        colors.monthly.value || com.armsx2.ui.xmb.XmbMode.active.value -> {
+            val month = com.armsx2.ui.xmb.XmbOriginalColors.now()
+            val level = com.armsx2.ui.xmb.XmbOriginalColors.bootColor
+            WaveFloor(rgb(month.start, level), rgb(month.end, level), month.angleDeg)
+        }
+        colors.rgbCycle.value -> {
+            val bottom = Color.hsv(0f, 0.92f, 0.98f)
+            WaveFloor(Color(bottom.red * 0.2f, bottom.green * 0.2f, bottom.blue * 0.2f), bottom, 180f)
+        }
+        colors.color.value != 0 -> {
+            val top = colors.glTop ?: return null
+            val bottom = colors.glBottom ?: return null
+            WaveFloor(rgb(top), rgb(bottom), 180f)
+        }
+        else -> null
+    }
 }
 
 /**
@@ -1712,6 +1792,17 @@ private fun LibraryOverflowMenu(
         ) {
             closeThen(onToggleCustomNames)
         }
+        // Where covers come from (ARMSX2 issue #1086): aldostools', or another repository or address.
+        run {
+            val source = com.armsx2.CoverSource.custom.value
+            LibraryOverflowItem(
+                glyph = "↓",
+                label = str("covers.source"),
+                trailing = source.ifEmpty { str("covers.source.default") }.let { if (it.length > 20) it.take(19) + "…" else it },
+            ) {
+                closeThen { com.armsx2.CoverSource.editing.value = true }
+            }
+        }
         LibraryOverflowItem(
             glyph = "A/あ",
             label = str("games.overflow.englishTitles"),
@@ -1812,6 +1903,57 @@ private fun BackgroundSheet(
                 BackgroundTile(str("games.background.addShort"), selected = false, onClick = onAdd) {
                     Text("+", fontSize = 34.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Where covers are downloaded from (ARMSX2's Cover Source, its issue #1086): a GitHub repository
+ * laid out like aldostools' Resources (owner/repo), or an address with {serial} in it; Default goes
+ * back to aldostools'. A sheet, as the categories and backgrounds are, so it works with a controller.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CoverSourceSheet(onDismiss: () -> Unit) {
+    var text by remember { mutableStateOf(com.armsx2.CoverSource.custom.value) }
+    val ok = com.armsx2.CoverSource.valid(text)
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            Modifier.fillMaxWidth().heightIn(max = 480.dp).verticalScroll(rememberScrollState())
+                .padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SectionTitle(str("covers.source"))
+            Text(
+                str("covers.source.desc"),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                singleLine = true,
+                isError = !ok,
+                placeholder = { Text("aldostools/Resources") },
+                supportingText = if (ok) null else ({ Text(str("covers.source.invalid")) }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TextButton(onClick = {
+                    com.armsx2.CoverSource.set("")
+                    onDismiss()
+                }) { Text(str("covers.source.default")) }
+                TextButton(
+                    enabled = ok,
+                    onClick = {
+                        com.armsx2.CoverSource.set(text)
+                        onDismiss()
+                    },
+                ) { Text(str("action.save")) }
             }
         }
     }
@@ -2472,7 +2614,7 @@ object HomeInputController {
      *  Search, Recents, Grid. When the toolbar is at the bottom it isn't above. */
     private fun zoneAboveGrid(): HomeZone = when {
         recentCount > 0 -> HomeZone.Recents
-        searchAvailable -> HomeZone.Search
+        searchAvailable && !toolbarAtBottom -> HomeZone.Search
         !toolbarAtBottom && toolbarActions.isNotEmpty() -> HomeZone.Toolbar
         else -> HomeZone.Grid
     }
@@ -2499,17 +2641,21 @@ object HomeInputController {
                     recentCount > 0 -> HomeZone.Recents
                     else -> HomeZone.Grid
                 }
-                toolbarAtBottom && dy < 0 -> zone.value = HomeZone.Grid
+                toolbarAtBottom && dy < 0 -> zone.value = if (searchAvailable) HomeZone.Search else HomeZone.Grid
                 dx != 0 && toolbarActions.isNotEmpty() ->
                     toolbarIndex.intValue = (toolbarIndex.intValue + dx).coerceIn(0, toolbarActions.lastIndex)
             }
-            HomeZone.Search -> when {
-                dy < 0 -> if (!toolbarAtBottom && toolbarActions.isNotEmpty()) zone.value = HomeZone.Toolbar
+            // With the toolbar at the bottom the search sits above it, below the grid.
+            HomeZone.Search -> if (toolbarAtBottom) when {
+                dy < 0 -> zone.value = HomeZone.Grid
+                dy > 0 -> if (toolbarActions.isNotEmpty()) zone.value = HomeZone.Toolbar
+            } else when {
+                dy < 0 -> if (toolbarActions.isNotEmpty()) zone.value = HomeZone.Toolbar
                 dy > 0 -> zone.value = if (recentCount > 0) HomeZone.Recents else HomeZone.Grid
             }
             HomeZone.Recents -> when {
                 dy < 0 -> zone.value = when {
-                    searchAvailable -> HomeZone.Search
+                    searchAvailable && !toolbarAtBottom -> HomeZone.Search
                     !toolbarAtBottom && toolbarActions.isNotEmpty() -> HomeZone.Toolbar
                     else -> HomeZone.Recents
                 }
@@ -2535,8 +2681,9 @@ object HomeInputController {
                 dy > 0 -> {
                     val before = viewModel.state.value.selectedIndex
                     viewModel.moveSelection(columns)
-                    if (viewModel.state.value.selectedIndex == before && toolbarAtBottom && toolbarActions.isNotEmpty()) {
-                        zone.value = HomeZone.Toolbar
+                    if (viewModel.state.value.selectedIndex == before && toolbarAtBottom) {
+                        if (searchAvailable) zone.value = HomeZone.Search
+                        else if (toolbarActions.isNotEmpty()) zone.value = HomeZone.Toolbar
                     }
                 }
             }

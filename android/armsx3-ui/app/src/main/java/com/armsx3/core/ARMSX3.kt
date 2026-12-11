@@ -87,6 +87,8 @@ class ARMSX3 {
     external fun frameGenShaderError(): String
     external fun getLibraryVersion(path: String): String?
     external fun initialize(rootDir: String, user: String, socInfo: String): Boolean
+    // Before initialize(): the app's private cache folder (Context.getCacheDir), for the SPU object cache.
+    external fun setPrivateCacheDir(dir: String)
     external fun logPreviousExit(line: String)
     external fun installFw(fd: Int, progressId: Long): Boolean
     external fun install(fd: Int, progressId: Long): Boolean
@@ -135,6 +137,11 @@ class ARMSX3 {
      */
     external fun setThermals(cpu: Float, gpu: Float, battery: Float, show: Boolean)
     external fun setRenderPosition(portraitTop: Boolean, topInset: Int)
+    /** Cardboard VR: the picture twice, side by side; size 20-100 (% of an eye's half), spacing and
+     *  vertical -100..100 (apart / higher when positive). */
+    external fun setCardboardVr(on: Boolean, size: Int, spacing: Int, vertical: Int)
+    /** Vertical Stretch: the picture's height in percent of the fitted picture's, 10-300. */
+    external fun setVerticalStretch(percent: Int)
     external fun setPadDeviceClasses(classes: IntArray)
 
     /** Write a line into the emulator's own log, the file testers actually send.
@@ -203,6 +210,20 @@ class ARMSX3 {
     external fun xmbPamFrame(handle: Long, dst: java.nio.ByteBuffer): Long
 
     external fun xmbPamClose(handle: Long)
+
+    /** XMB mode's music player: a whole song Android cannot play (ALAC, AIFF, WMA) as a 16-bit
+     *  stereo WAV at [outPath]. [inPath] may be /proc/self/fd/N for a document. Slow: IO thread. */
+    external fun xmbDecodeSong(inPath: String, outPath: String): Boolean
+
+    /** XMB mode's video player for what Android cannot play (AVI, WMV, MPEG, AC3 and DTS sound):
+     *  [path] decoded by FFmpeg onto [surface] from [startMs]; a handle, or 0. */
+    external fun xmbPlayerOpen(path: String, surface: android.view.Surface, startMs: Long): Long
+
+    /** A command to an open player: 1 play, 2 pause, 3 seek to [arg] ms; or a question: 4 position,
+     *  5 duration (ms), 6 state (0 playing, 1 paused, 2 ended, 3 failed), 7 and 8 the picture's shape. */
+    external fun xmbPlayer(handle: Long, command: Int, arg: Long): Long
+
+    external fun xmbPlayerClose(handle: Long)
     // ---- RPCN ----
     //
     // All of these block on the network. Call them off the main thread.
@@ -230,6 +251,18 @@ class ARMSX3 {
     /** Holds a signed-in session open for a friends screen (true, signing in if needed) or lets it go (false).
      *  Returns "" on success or a message. */
     external fun rpcnFriendsSession(open: Boolean): String
+
+    /** In-game voice chat's other players as JSON [{npid, muted}]; "[]" with no game or no voice chat. */
+    external fun voiceChatMembers(): String
+
+    /** Mutes or unmutes one player in the running game's voice chat. */
+    external fun voiceChatSetMemberMuted(npid: String, muted: Boolean)
+
+    /** Whether our microphone is muted for voice chat (until the game stops). */
+    external fun voiceChatMicMuted(): Boolean
+
+    /** Mutes or unmutes our microphone for voice chat; returns the new state. */
+    external fun voiceChatToggleMic(): Boolean
 
     /** Game invites received and not yet used, as JSON [{id, from, subject, body}]. Never signs in. */
     external fun rpcnGetInvites(): String
@@ -314,6 +347,12 @@ class ARMSX3 {
     external fun usbPassedThrough(): Int
     external fun takeGameError(): String
 
+    /** True once ZeroFG, switched on, cannot run this session (no device B, a failed open for good). */
+    external fun zeroFgUnavailable(): Boolean
+
+    /** True once per app run, the first time a game pipeline fails on Qualcomm's own driver (GameErrorNotice.showDriverHint). */
+    external fun takeDriverHint(): Boolean
+
     /** Coalesce the config file writes of every settingsSet until [settingsEndBatch]. */
     external fun settingsBeginBatch()
     external fun settingsEndBatch()
@@ -358,6 +397,8 @@ class ARMSX3 {
     /** ADPF telemetry: flip-to-flip period, CPU work in that window, and the presenting
      *  thread's OS tid. All return 0 when not yet measured -- treat 0 as "skip". */
     external fun getFramePeriodNs(): Long
+    /** The frames the game has presented so far, only ever counting up (0 on an older core). */
+    external fun getPresentedFrames(): Long
     external fun getFrameWorkNs(): Long
     external fun getRsxThreadTid(): Int
     external fun supportsCustomDriverLoading(): Boolean
@@ -416,7 +457,9 @@ class ARMSX3 {
 
 
     companion object {
-        var initialized = false
+        // Set by Rpcs3Bridge.initialize once the core has its folders; read from other threads
+        // (the avatar loaders wait on it), hence volatile.
+        @Volatile var initialized = false
         val instance = ARMSX3()
         var rootDirectory = ""
         var nativeLibDirectory = ""

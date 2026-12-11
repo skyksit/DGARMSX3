@@ -31,6 +31,7 @@ object TouchControls {
     private const val KEY_ACTIVE = "touch.active"
     private const val KEY_OPACITY = "touch.opacity"
     private const val KEY_PRESSURE_PERCENT = "touch.pressurePercent"
+    private const val KEY_STICK_TRAVEL = "touch.stickTravelPercent"
     // #357: pause button is now a visible top-right single-tap button; this toggles its glyph
     // (off = invisible but still tappable). The migration key one-shot relocates the old
     // invisible center pause hotspot to the new top-right spot for existing layouts.
@@ -79,6 +80,7 @@ object TouchControls {
     /** Set once [migrateDpadSpacing] has run. */
     private const val KEY_DPAD_SPACING_MIGRATED = "touch.dpadSpacing.migrated"
     private const val KEY_FLOATING_STICK = "touch.floatingStick"
+    private const val KEY_STICK_TAP_CLICK = "touch.stickTapClick"
     private const val KEY_FULL_HALF_STICKS = "touch.fullHalfSticks"
     private const val KEY_FULL_HALF_KEEP_LEFT = "touch.fullHalfKeepLeftStick"
     private const val KEY_ANALOG_EXTRA = "touch.analogExtra"
@@ -283,6 +285,13 @@ object TouchControls {
     // under KEY_FLOATING_STICK.
     val floatingStick = mutableStateOf(false)
 
+    // A quick tap on an on-screen stick, lifted before it was dragged anywhere, clicks the stick
+    // (L3 / R3) as pressing a real thumbstick in does; a drag still moves it. Suggested by
+    // KitsunetsukiOP on Discord, so the stick clicks need no buttons of their own. Off by default:
+    // games that read a stick being touched lightly would otherwise get clicks they never had.
+    // Global; persisted under KEY_STICK_TAP_CLICK.
+    val stickTapClick = mutableStateOf(false)
+
     // Full-half invisible analog sticks: the entire LEFT half of the screen acts as
     // the left stick and the RIGHT half as the right stick, with nothing drawn — each finger drives
     // its stick from wherever it touches down (floating origin). The normal L/R stick widgets are
@@ -415,6 +424,25 @@ object TouchControls {
         // settings slider, not from the layout editor, so save() may never be called.
         runCatching { MainActivityRuntime.prefs.edit().putInt(KEY_PRESSURE_PERCENT, c).apply() }
     }
+
+    /** How far a thumb moves from a touch stick's centre for full tilt, as a percentage of the
+     *  default reach (the thumb cap's travel, two thirds of the stick's radius). One value for
+     *  every touch stick: the on-screen ones and the invisible half-screen ones. A longer reach
+     *  leaves more of the drag for walking and slow aiming; the thumb art stays inside the ring
+     *  and reaches its edge exactly at full tilt either way. It sets the raw tilt only: the Stick
+     *  Feel settings (deadzone, curve, sensitivity) shape that afterwards, as they do a controller's
+     *  stick (ControllerMappings.shapeStickVector). Persisted. Same setting and key as ARMSX2's. */
+    val stickTravelPercent = mutableIntStateOf(100)
+
+    fun setStickTravelPercent(v: Int) {
+        val c = v.coerceIn(STICK_TRAVEL_MIN, STICK_TRAVEL_MAX)
+        stickTravelPercent.intValue = c
+        // Persisted now, like the pressure amount: a settings slider drives it, not the layout editor.
+        runCatching { MainActivityRuntime.prefs.edit().putInt(KEY_STICK_TRAVEL, c).apply() }
+    }
+
+    const val STICK_TRAVEL_MIN = 50
+    const val STICK_TRAVEL_MAX = 250
 
     // PS2 DualShock2 pressure-sensitive inputs (keycodes match native-lib.cpp's
     // setPadButton map): d-pad, face buttons, L1/L2/R1/R2. Start/Select/L3/R3 are
@@ -867,6 +895,8 @@ object TouchControls {
         activeLayout.value = match.layoutFor(portrait.value).copy()
         opacity.floatValue = MainActivityRuntime.prefs.getFloat(KEY_OPACITY, 0.55f).coerceIn(0.0f, 1.0f)
         pressurePercent.intValue = MainActivityRuntime.prefs.getInt(KEY_PRESSURE_PERCENT, 50).coerceIn(5, 100)
+        stickTravelPercent.intValue = MainActivityRuntime.prefs.getInt(KEY_STICK_TRAVEL, 100)
+            .coerceIn(STICK_TRAVEL_MIN, STICK_TRAVEL_MAX)
         faceMultiTouch.value = MainActivityRuntime.prefs.getBoolean(KEY_FACE_MULTI, true)
         gestureEnabled.value = MainActivityRuntime.prefs.getBoolean(KEY_GESTURE_ON, false)
         gestureSwipeUp.intValue = MainActivityRuntime.prefs.getInt(KEY_GESTURE_UP, 0)
@@ -889,6 +919,7 @@ object TouchControls {
         dpadSpacing.floatValue =
             MainActivityRuntime.prefs.getFloat(KEY_DPAD_SPACING, DEFAULT_DPAD_SPACING).coerceIn(0.0f, 0.35f)
         floatingStick.value = MainActivityRuntime.prefs.getBoolean(KEY_FLOATING_STICK, false)
+        stickTapClick.value = MainActivityRuntime.prefs.getBoolean(KEY_STICK_TAP_CLICK, false)
         fullHalfSticks.value = MainActivityRuntime.prefs.getBoolean(KEY_FULL_HALF_STICKS, false)
         fullHalfKeepLeftStick.value = MainActivityRuntime.prefs.getBoolean(KEY_FULL_HALF_KEEP_LEFT, false)
         analogExtraEnabled.value = MainActivityRuntime.prefs.getBoolean(KEY_ANALOG_EXTRA, false)
@@ -995,6 +1026,7 @@ object TouchControls {
                 .putBoolean(KEY_TIGHT_SHOULDERS, tightShoulders.value)
                 .putFloat(KEY_DPAD_SPACING, dpadSpacing.floatValue)
                 .putBoolean(KEY_FLOATING_STICK, floatingStick.value)
+                .putBoolean(KEY_STICK_TAP_CLICK, stickTapClick.value)
                 .putBoolean(KEY_FULL_HALF_STICKS, fullHalfSticks.value)
                 .putBoolean(KEY_FULL_HALF_KEEP_LEFT, fullHalfKeepLeftStick.value)
                 .putBoolean(KEY_GRID_SNAP, gridSnap.value)
@@ -1256,6 +1288,23 @@ object TouchControls {
         }
     }
 
+    /** Whether [serial] has a touch layout, or a profile choice, of its own. */
+    fun hasGameSettings(serial: String?): Boolean {
+        if (serial.isNullOrEmpty()) return false
+        val prefs = MainActivityRuntime.prefs
+        return prefs.contains(KEY_LAYOUT_GAME_PREFIX + serial) ||
+            prefs.contains(KEY_LAYOUT_GAME_PREFIX + serial + ".portrait") ||
+            prefs.contains(KEY_ACTIVE_GAME_PREFIX + serial)
+    }
+
+    /** Drop [serial]'s own layout and profile choice, so it follows the global profile again
+     *  (the Info tab's Delete ARMSX3 data). */
+    fun forgetGame(serial: String?) {
+        if (serial.isNullOrEmpty()) return
+        clearGameLayout(serial)
+        MainActivityRuntime.prefs.edit { remove(KEY_ACTIVE_GAME_PREFIX + serial) }
+    }
+
     /** Reset chip: only clear the running game's per-serial layout when a VM is
      *  actually up. From the library (Global Default edit) there is no per-game
      *  key to clear, and MainActivityRuntime.currentGame may still point at the last-played
@@ -1397,6 +1446,11 @@ object TouchControls {
 
     fun setFloatingStick(enabled: Boolean) {
         floatingStick.value = enabled
+        persist()
+    }
+
+    fun setStickTapClick(enabled: Boolean) {
+        stickTapClick.value = enabled
         persist()
     }
 

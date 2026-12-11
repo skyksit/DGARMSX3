@@ -7,7 +7,7 @@
 #include "shared.h"
 
 #include "Emu/Cell/timers.hpp"
-#include "Emu/System.h" // dgplayer: was "Emu/system.h" (macOS case-insensitive only)
+#include "Emu/System.h"
 #include "Utilities/Thread.h"
 #include "Emu/RSX/rsx_profiler.h"
 

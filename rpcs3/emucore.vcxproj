@@ -118,6 +118,9 @@
     <ClCompile Include="Emu\IPC_socket.cpp" />
     <ClCompile Include="Emu\localized_string.cpp" />
     <ClCompile Include="Emu\NP\clans_config.cpp" />
+    <ClCompile Include="Emu\NP\cmrc2_entitlements.cpp" />
+    <ClCompile Include="Emu\NP\cmrc2_products.cpp" />
+    <ClCompile Include="Emu\NP\cmrc2_util.cpp" />
     <ClCompile Include="Emu\NP\rpcn_config.cpp" />
     <ClCompile Include="Emu\NP\rpcn_countries.cpp" />
     <ClCompile Include="Emu\NP\upnp_config.cpp" />
@@ -162,6 +165,7 @@
     <ClCompile Include="Emu\RSX\Overlays\HomeMenu\overlay_home_menu_settings.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\HomeMenu\overlay_home_menu_savestate.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\HomeMenu\overlay_home_menu_sidebar_page.cpp" />
+    <ClCompile Include="Emu\RSX\Overlays\HomeMenu\overlay_home_menu_voice_chat.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\BigPicture\overlay_big_picture.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\BigPicture\overlay_big_picture_game_details.cpp" />
     <ClCompile Include="Emu\RSX\Overlays\BigPicture\overlay_big_picture_game_grid.cpp" />
@@ -682,6 +686,9 @@
     <ClInclude Include="Emu\localized_string_id.h" />
     <ClInclude Include="Emu\NP\clans_client.h" />
     <ClInclude Include="Emu\NP\clans_config.h" />
+    <ClInclude Include="Emu\NP\cmrc2_entitlements.h" />
+    <ClInclude Include="Emu\NP\cmrc2_products.h" />
+    <ClInclude Include="Emu\NP\cmrc2_util.h" />
     <ClInclude Include="Emu\NP\pb_helpers.h" />
     <ClInclude Include="Emu\NP\generated\np2_structs.pb.h" />
     <ClInclude Include="Emu\NP\np_contexts.h" />
@@ -765,6 +772,7 @@
     <ClInclude Include="Emu\RSX\Overlays\HomeMenu\overlay_home_menu_settings.h" />
     <ClInclude Include="Emu\RSX\Overlays\HomeMenu\overlay_home_menu_savestate.h" />
     <ClInclude Include="Emu\RSX\Overlays\HomeMenu\overlay_home_menu_sidebar_page.h" />
+    <ClInclude Include="Emu\RSX\Overlays\HomeMenu\overlay_home_menu_voice_chat.h" />
     <ClInclude Include="Emu\RSX\Overlays\BigPicture\overlay_big_picture.h" />
     <ClInclude Include="Emu\RSX\Overlays\BigPicture\overlay_big_picture_game_details.h" />
     <ClInclude Include="Emu\RSX\Overlays\BigPicture\overlay_big_picture_game_grid.h" />

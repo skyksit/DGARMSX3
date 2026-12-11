@@ -52,8 +52,37 @@ object CustomDriver {
         val label: String,
         val releasesUrl: String,
         val idPrefix: String,
+        /** Whether to list this source for the device's GL_RENDERER (null when unknown).
+         *  Sources that only build for one GPU family say so here; the rest list everywhere. */
+        val supports: (renderer: String?) -> Boolean = { true },
+        /** Which .zip assets are Android driver packs. For repos that also publish packages for
+         *  other hosts in the same release; the rest list every .zip. */
+        val acceptsAsset: (assetName: String) -> Boolean = { true },
     )
+    /** The GPUs MaliSX2 drives, from its README as of 0.6.2: every Mali of arch 7 (Bifrost G31, G51,
+     *  G52, G76), arch 9 (Valhall G57, G68, G77, G78, G78AE included), arch 10 (G310, G510, G610,
+     *  G710), arch 11 (G615, G715, Immortalis-G715 included) and arch 12 (G620, G720; the Dimensity
+     *  8400's G720 MC7 among them). Not the arch 6 Bifrost parts (G71, G72), not Midgard (T-series),
+     *  not arch 13 on (G625, G725, G925, the G1 parts of the Dimensity 9500). The renderer reads like "Mali-G57 MC2" or "Mali-G715-Immortalis MC11". No \b
+     *  after the number so "G78AE" matches; (?!\d) keeps G31 from matching G310 and G51 from G510.
+     *  An unknown renderer matches nothing, so only a Mali it drives ever sees it. */
+    private val MALISX2_SUPPORTED_MALI =
+        Regex("""\bG(?:31|51|52|57|68|76|77|78|310|510|610|615|620|710|715|720)(?!\d)""", RegexOption.IGNORE_CASE)
+    internal fun isMaliSX2Supported(renderer: String?): Boolean =
+        renderer != null &&
+            (renderer.contains("Mali", ignoreCase = true) || renderer.contains("Immortalis", ignoreCase = true)) &&
+            MALISX2_SUPPORTED_MALI.containsMatchIn(renderer)
+
     private val DRIVER_SOURCES = listOf(
+        // bmdhacks/malisx2: a Vulkan driver for Mali on the stock kbase kernel driver, built for
+        // ARMSX2. One adrenotools pack per release (meta.json + libvulkan_malisx2.so), loaded like
+        // the Turnip packs. Listed first, and only on the Mali GPUs it drives.
+        DriverSource(
+            "bmdhacks · MaliSX2",
+            "https://api.github.com/repos/bmdhacks/malisx2/releases",
+            "malisx2",
+            supports = ::isMaliSX2Supported,
+        ),
         DriverSource(
             "AdrenoToolsDrivers",
             "https://api.github.com/repos/K11MCH1/AdrenoToolsDrivers/releases",
@@ -94,6 +123,25 @@ object CustomDriver {
             "https://api.github.com/repos/WearyConcern1165/ExynosTools/releases",
             "exynostools",
         ),
+        // avavo/MdiEx — the packs ExynosTools republishes, released here first and newer: one zip
+        // per Exynos chip (2200, 2400, 2600, ...) plus a chip-neutral "Nativo" base. Same meta.json
+        // zip format. Xclipse only, so it is listed only where GL_RENDERER names an Xclipse part.
+        DriverSource(
+            "avavo · MdiEx",
+            "https://api.github.com/repos/avavo/MdiEx/releases",
+            "mdiex",
+            supports = { r -> r == null || r.contains("Xclipse", ignoreCase = true) },
+        ),
+        // JimVulkan/radv-xclipse: Mesa's RADV ported to every Xclipse GPU (920 to 960). Each release also
+        // ships a Wayland package (for Bannerlator) and a glibc one (for Linux under Termux); only the
+        // plain zip (meta.json + vulkan.radeon.so) is an Android driver pack. Xclipse only, as for MdiEx.
+        DriverSource(
+            "JimVulkan · RADV Xclipse",
+            "https://api.github.com/repos/JimVulkan/radv-xclipse/releases",
+            "radvxclipse",
+            supports = { r -> r == null || r.contains("Xclipse", ignoreCase = true) },
+            acceptsAsset = { a -> !a.contains("-wayland-", ignoreCase = true) && !a.contains("-glibc-", ignoreCase = true) },
+        ),
     )
 
     /** Sane default for the driver's library soname when meta.json
@@ -129,6 +177,9 @@ object CustomDriver {
         val assetUrl: String,
         val sizeBytes: Long,
         val source: String = "",
+        /** What a list shows for it: the release's name, or the zip's own name when the release
+         *  ships one zip per device (MdiEx: 1480, 2200, 2400, ...), so each row says which one it is. */
+        val title: String = releaseName,
     )
 
     // ---- Installed drivers --------------------------------------------------
@@ -179,13 +230,13 @@ object CustomDriver {
 
     // ---- GitHub release list ------------------------------------------------
 
-    /** Fetch the K11MCH1/AdrenoToolsDrivers releases and flatten into
-     *  one RemoteDriver per .zip asset. Suspending — caller must wrap
-     *  in `withContext(Dispatchers.IO)` (the JNI call blocks the
+    /** Fetch every source that supports [renderer] (the system GL_RENDERER, probed once and
+     *  cached by GpuInfo) and flatten into one RemoteDriver per .zip asset. Suspending — caller
+     *  must wrap in `withContext(Dispatchers.IO)` (the JNI call blocks the
      *  calling thread). Returns empty list on any network/parse error;
      *  callers can detect "I had drivers shown a moment ago, now
      *  nothing" by tracking the previous size. */
-    fun fetchRemote(): List<RemoteDriver> {
+    fun fetchRemote(renderer: String? = GpuInfo.rendererName()): List<RemoteDriver> {
         val userAgent = "ARMSX2/" + runCatching {
             NativeApp.getBuildVersion()
         }.getOrNull().orEmpty().ifEmpty { "dev" }
@@ -194,6 +245,7 @@ object CustomDriver {
         // Sequential per source; one dead/rate-limited source returns empty and
         // never blanks the others. Dedup by id guards the LazyVerticalGrid key set.
         for (src in DRIVER_SOURCES) {
+            if (!src.supports(renderer)) continue
             for (rd in fetchSource(src, userAgent)) {
                 if (seen.add(rd.id)) out += rd
             }
@@ -223,10 +275,14 @@ object CustomDriver {
             val releaseName = release.optString("name").ifEmpty { tag }
             val publishedAt = release.optString("published_at")
             val assets = release.optJSONArray("assets") ?: continue
+            val zips = (0 until assets.length()).count {
+                assets.optJSONObject(it)?.optString("name")
+                    ?.let { n -> n.endsWith(".zip", ignoreCase = true) && src.acceptsAsset(n) } == true
+            }
             for (j in 0 until assets.length()) {
                 val asset = assets.optJSONObject(j) ?: continue
                 val assetName = asset.optString("name")
-                if (!assetName.endsWith(".zip", ignoreCase = true)) continue
+                if (!assetName.endsWith(".zip", ignoreCase = true) || !src.acceptsAsset(assetName)) continue
                 val url = asset.optString("browser_download_url")
                 if (url.isEmpty()) continue
                 val size = asset.optLong("size", 0L)
@@ -243,11 +299,16 @@ object CustomDriver {
                     assetUrl = url,
                     sizeBytes = size,
                     source = src.label,
+                    title = if (zips > 1) zipTitle(assetName) else releaseName,
                 )
             }
         }
         return out
     }
+
+    /** "MdiEx_1480_v3.6.zip" -> "MdiEx 1480 v3.6". */
+    private fun zipTitle(assetName: String): String =
+        assetName.substring(0, assetName.length - ".zip".length).replace('_', ' ').trim().ifEmpty { assetName }
 
     /** Stable id from `<tag>-<assetBase>`. Strips ".zip" + non-filename
      *  chars so the driver dir name is dlopen-safe (paths get fed straight

@@ -16,6 +16,7 @@
 #include "util/vm.hpp"
 #include "sysPrxForUser.h"
 #include "cellAudio.h"
+#include "cellSysutilAvc2.h"
 #include "util/video_provider.h"
 
 #include <cmath>
@@ -1137,8 +1138,11 @@ void cell_audio_thread::operator()()
 				// Underruns SINCE THE LAST LINE, not since boot: what matters is whether the
 				// output is breaking up now, and a running total from a rough patch minutes ago
 				// hides that. Non-zero here is crackling, measured rather than inferred.
+				// A backend opened again (Oboe after ErrorDisconnected) counts from 0, so the
+				// total can drop below the last one; the difference then wrapped and printed
+				// underruns=18446744073709551612.
 				const u64 underruns_total = cfg.backend ? cfg.backend->get_underruns() : 0;
-				const u64 underruns = underruns_total - m_last_underruns;
+				const u64 underruns = underruns_total >= m_last_underruns ? underruns_total - m_last_underruns : underruns_total;
 				m_last_underruns = underruns_total;
 
 				cellAudio.notice("Audio buffer: queued=%.1fms target=%.1fms (%.0f%%) period=%.0f%% "
@@ -1659,6 +1663,8 @@ void cell_audio_thread::mix(float* out_buffer, s32 offset)
 			fmt::throw_exception("Unknown channel count (port=%u, channel=%d)", port.number, port.num_channels);
 		}
 	}
+
+	cellSysutilAvc2MixVoice(out_buffer, AUDIO_BUFFER_SAMPLES, out_channels, master_volume);
 }
 
 void cell_audio_thread::finish_port_volume_stepping()

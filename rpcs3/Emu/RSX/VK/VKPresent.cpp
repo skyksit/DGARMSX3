@@ -1,13 +1,18 @@
 #include "stdafx.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "VKCommandStream.h"
 #include "VKGSRender.h"
 #include "VKFrameGen.h"
+#include "ZeroFG/VKZeroFG.h"
 #include "vkutils/buffer_object.h"
 #include "vkutils/memory.h"
 #include "Emu/RSX/Overlays/overlay_manager.h"
 #include "Emu/RSX/Overlays/overlay_debug_overlay.h"
 #include "Emu/Cell/Modules/cellVideoOut.h"
 #include "Emu/RSX/rsx_profiler.h"
+#include "Emu/RSX/vertical_stretch.h"
 #include "vkutils/gpu_timer.h"
 
 #include "upscalers/bilinear_pass.hpp"
@@ -16,7 +21,7 @@
 #include "upscalers/sgsr_pass.h"
 #endif
 #include "upscalers/nearest_pass.hpp"
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
 #include "upscalers/librashader_pass.h"
 #endif
 #include "util/asm.hpp"
@@ -30,7 +35,11 @@
 #include "Emu/RSX/NV47/HW/context_accessors.define.h"
 
 extern atomic_t<bool> g_user_asked_for_screenshot;
+extern atomic_t<bool> g_flush_pipeline_cache_requested;
+extern atomic_t<u64> g_pipeline_cache_flush_generation;
 extern atomic_t<recording_mode> g_recording_mode;
+// android/src/armsx3-core.cpp: Cardboard VR, packed (see _armsx3_setCardboardVr)
+extern atomic_t<u32> g_cardboard_vr;
 // android/src/remote_play.cpp
 extern atomic_t<u32> g_remote_play_max_size;
 extern atomic_t<u32> g_remote_play_frames;
@@ -62,6 +71,107 @@ namespace
 	}
 }
 
+void VKGSRender::zerofg_update_authority()
+{
+#if defined(ANDROID) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+	const bool wanted = zerofg_wanted();
+	VKZeroFG::SetUserSettings(wanted, zerofg_multiplier());
+
+	auto* wsi = dynamic_cast<vk::swapchain_WSI*>(m_swapchain.get());
+	if (!wsi || swapchain_unavailable || m_zerofg_handoff_reinit)
+	{
+		// A rebuild is under way; reinitialize_swapchain deals with ZeroFG's side of it.
+		return;
+	}
+
+	// ARMSX3: ZeroFG's device B exists only while ZeroFG is on. Switched on in game, it comes up here, before
+	// the swapchain is rebuilt for it below. Switched off, it goes once the window is this renderer's again:
+	// the swapchain rebuilt without ZeroFG and nothing connected, so no frame of this or an earlier flip
+	// still feeds it (the release also waits for this device to go idle).
+	if (wanted)
+	{
+		VKZeroFG::BringUpForSetting();
+	}
+	else if (m_swapchain_zerofg == wanted && !wsi->is_offscreen() && !VKZeroFG::Connected())
+	{
+		VKZeroFG::ReleaseForSetting();
+	}
+
+	if (m_swapchain_zerofg != wanted)
+	{
+		// ZeroFG was switched on or off in game, and the swapchain was built for the other state: its
+		// images lack TRANSFER_SRC when built with ZeroFG off, so nothing could be captured (this is
+		// why switching it back on never armed). ZeroFG leaves the window first, then the swapchain is
+		// rebuilt (reinitialize_swapchain sets m_swapchain_zerofg); the next flip offers the window again.
+		if (VKZeroFG::Connected())
+		{
+			VKZeroFG::DisconnectSurface();
+		}
+
+		if (wsi->is_offscreen())
+		{
+			wsi->set_offscreen(false);
+		}
+
+		swapchain_unavailable = true;
+		return;
+	}
+
+	const bool failed = VKZeroFG::ReconnectRequested();
+
+	if (failed || (VKZeroFG::Connected() && (!wanted || VKZeroFG::ModeChanged() || VKZeroFG::CaptureChanged())))
+	{
+		// The presenter gave the window back, or ZeroFG was switched off (or to another engine) in
+		// game, or the output path changed what kind of frame it gets (CaptureChanged: a new connection
+		// generates at the new kind's size): take it off the window, and give this renderer a real
+		// swapchain on the surface again. CanConnect offers the window again on a later flip.
+		if (failed)
+		{
+			VKZeroFG::FailOpen();
+		}
+		else
+		{
+			VKZeroFG::DisconnectSurface();
+		}
+
+		if (wsi->is_offscreen())
+		{
+			wsi->set_offscreen(false);
+			swapchain_unavailable = true;
+		}
+	}
+	else if (!wsi->is_offscreen() && wanted && VKZeroFG::CanConnect() &&
+		(m_swapchain->supports_automatic_wm_reports() ||
+			(m_swapchain_dims.width == m_frame->client_width() + 0u &&
+				m_swapchain_dims.height == m_frame->client_height() + 0u)))
+	{
+		// Only on a swapchain that matches the window. Right after a rotation the window has its new
+		// size but the swapchain still has the old one (the size check in flip, below this call,
+		// rebuilds it): connected then, the presenter took the old size, the game's next frames did
+		// not fit it (invalid_geometry), and it gave the window back, one of its three fail-opens.
+		VKZeroFG::OutputSurface output;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+		output.window = m_frame->handle();
+#else
+		output.window = std::get<ANativeWindow*>(m_frame->handle());
+#endif
+		output.surface = wsi->get_surface();
+		output.width = m_swapchain->get_width();
+		output.height = m_swapchain->get_height();
+		output.format = m_swapchain->get_surface_format();
+		VKZeroFG::ConnectSurface(output);
+	}
+	else if (!wsi->is_offscreen() && VKZeroFG::OwnsOutput() && VKZeroFG::MainSurfaceHandoffPending())
+	{
+		// The swapchain goes, the surface stays for ZeroFG's presenter. Rebuilt as offscreen images
+		// by reinitialize_swapchain (which drains the device first); ZeroFG is told once that is done.
+		wsi->set_offscreen(true);
+		m_zerofg_handoff_reinit = true;
+		swapchain_unavailable = true;
+	}
+#endif
+}
+
 bool VKGSRender::reinitialize_swapchain()
 {
 	// Never rebuild a swapchain on a lost device.
@@ -81,8 +191,34 @@ bool VKGSRender::reinitialize_swapchain()
 		return false;
 	}
 
+	// A frame still held for frame generation goes to the swapchain it was acquired from while that
+	// swapchain still exists; the lost-surface path below destroys it first thing. present() skips
+	// it when the swapchain is already unusable.
+	present_after_generated(true);
+
+	// A rebuild while ZeroFG holds the window (a resize, a rotation, a new window): its presenter is on
+	// the surface this is about to rebuild around, so it leaves first, and this renderer goes back to a
+	// real swapchain. The next flip offers the window again (zerofg_update_authority). The handoff
+	// itself is also a rebuild, but one that is meant to end offscreen.
+	if (auto* zerofg_wsi = dynamic_cast<vk::swapchain_WSI*>(m_swapchain.get());
+		zerofg_wsi && zerofg_wsi->is_offscreen() && !m_zerofg_handoff_reinit)
+	{
+		VKZeroFG::DisconnectSurface();
+		zerofg_wsi->set_offscreen(false);
+
+		// Offscreen images cannot tell that the window was replaced; a real swapchain finds out by
+		// failing, and by then the surface is the one that has to be rebuilt.
+		if (m_display_epoch != m_frame->display_epoch())
+		{
+			m_surface_lost = true;
+		}
+	}
+
 	if (m_surface_lost)
 	{
+		// ZeroFG's presenter may be on the surface that is about to be destroyed.
+		VKZeroFG::DisconnectSurface();
+
 		// Not while the emulator is stopping. Leaving a game closes its screen, so Android destroys
 		// the window while the renderer is still drawing its last frames, and the surface is lost
 		// mid-stop. handle() cannot wait for a new window then and hands back the one it already
@@ -192,6 +328,14 @@ bool VKGSRender::reinitialize_swapchain()
 		vk::remove_framebuffers_with_image(m_swapchain->get_image(i));
 	}
 
+	// The upright frame of a turned swapchain is shaped for that swapchain (see flip()); the next
+	// turned flip makes one for the new one. The queues are idle, so it can go now.
+	if (m_prerotation_frame)
+	{
+		vk::remove_framebuffers_with_image(m_prerotation_frame->value);
+		m_prerotation_frame.reset();
+	}
+
 	// Reset frame context storage
 	for (auto& ctx : m_frame_context_storage)
 	{
@@ -208,14 +352,32 @@ bool VKGSRender::reinitialize_swapchain()
 	m_deferred_present_frame = nullptr;
 	m_framegen_blit_cb_count = 0;
 
+	// Presented at the top of this function; cleared again so nothing can point into freed contexts.
+	m_present_after_generated = nullptr;
+	m_held_generated_count = 0;
+
 	// Read with the same setting init() reads to pick the present mode. See m_swapchain_framegen.
-	m_swapchain_framegen = g_cfg.video.frame_generation != frame_generation_mode::off;
+	m_swapchain_framegen = lsfg_wanted();
+	m_swapchain_zerofg = zerofg_wanted();
+	m_swapchain_prerotation = !g_cfg.video.disable_swapchain_prerotation;
 
 	// Rebuild swapchain. Old swapchain destruction is handled by the init_swapchain call
 	if (!m_swapchain->init(m_swapchain_dims.width, m_swapchain_dims.height))
 	{
 		rsx_log.warning("Swapchain initialization failed. Request ignored [%dx%d]", m_swapchain_dims.width, m_swapchain_dims.height);
 		swapchain_unavailable = true;
+
+		if (m_zerofg_handoff_reinit)
+		{
+			// The offscreen images could not be made: ZeroFG leaves, and the retry builds a real swapchain.
+			m_zerofg_handoff_reinit = false;
+			VKZeroFG::DisconnectSurface();
+
+			if (auto* zerofg_wsi = dynamic_cast<vk::swapchain_WSI*>(m_swapchain.get()))
+			{
+				zerofg_wsi->set_offscreen(false);
+			}
+		}
 
 		// Distinguish "no usable window right now" from "the VkSurfaceKHR is dead". Retrying
 		// against a dead surface queries the same dead handle forever; the block at the top of
@@ -291,6 +453,18 @@ bool VKGSRender::reinitialize_swapchain()
 	swapchain_unavailable = false;
 	should_reinitialize_swapchain = false;
 	m_vsync_mode = g_cfg.video.vsync;
+
+	if (m_zerofg_handoff_reinit)
+	{
+		// The window is free of this renderer's swapchain: ZeroFG's presenter takes it.
+		m_zerofg_handoff_reinit = false;
+
+		if (m_swapchain->is_offscreen())
+		{
+			VKZeroFG::MainSurfaceReleasedByA();
+		}
+	}
+
 	return true;
 }
 
@@ -303,9 +477,17 @@ bool VKGSRender::reinitialize_swapchain()
 // Best-effort throughout. A generated frame is an extra, so every failure path here simply
 // returns and lets the real frame present normally -- dropping an interpolated frame is invisible,
 // while stalling or presenting a torn one is not.
-vk::command_buffer_chunk* VKGSRender::present_generated_frame(VkImage src)
+vk::command_buffer_chunk* VKGSRender::present_generated_frame(VkImage src, bool hold_present)
 {
 	if (src == VK_NULL_HANDLE || swapchain_unavailable || m_swapchain->is_headless())
+	{
+		return nullptr;
+	}
+
+	// A turned swapchain takes only frames captured from its own turned images (flip(), the turn).
+	// A frame generated at game resolution would be blitted in unturned: drop it. That can only be
+	// one left over from before the swapchain turned.
+	if (m_swapchain->get_pre_rotation() && vk::frame_gen::generated_at_game_resolution())
 	{
 		return nullptr;
 	}
@@ -464,7 +646,7 @@ vk::command_buffer_chunk* VKGSRender::present_generated_frame(VkImage src)
 				// the generated rate instead of the game's.
 				for (const auto& view : overlay_manager->get_views())
 				{
-					const areau render_area = view->use_window_space ? display_area : areau(area);
+					const areau render_area = view->use_window_space ? display_area : areau(m_framegen_overlay_area);
 					ui_renderer->run(*cmd, render_area, fbo, single_target_pass, m_texture_upload_buffer_ring_info, *view.get(), false);
 				}
 			}
@@ -486,8 +668,12 @@ vk::command_buffer_chunk* VKGSRender::present_generated_frame(VkImage src)
 		VkImageBlit region = {};
 		region.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 		region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-		region.srcOffsets[1] = { s32(m_swapchain_dims.width), s32(m_swapchain_dims.height), 1 };
-		region.dstOffsets[1] = { s32(m_swapchain_dims.width), s32(m_swapchain_dims.height), 1 };
+		// A turned swapchain's images, and the frames captured from them, have the window's axes swapped.
+		const bool turned = m_swapchain->get_pre_rotation() != 0;
+		const s32 copy_w = s32(turned ? m_swapchain->get_image_width() : m_swapchain_dims.width);
+		const s32 copy_h = s32(turned ? m_swapchain->get_image_height() : m_swapchain_dims.height);
+		region.srcOffsets[1] = { copy_w, copy_h, 1 };
+		region.dstOffsets[1] = { copy_w, copy_h, 1 };
 
 		vkCmdBlitImage(*cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 			// NEAREST: source and destination are the same size, so linear filtering buys nothing and
@@ -497,6 +683,9 @@ vk::command_buffer_chunk* VKGSRender::present_generated_frame(VkImage src)
 		vk::change_image_layout(*cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 			VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, range);
 	}
+
+	// present_after_generated polls this buffer from right after the flip, long before it is done
+	arm_completion_marker(cmd);
 
 	cmd->end();
 
@@ -546,11 +735,114 @@ vk::command_buffer_chunk* VKGSRender::present_generated_frame(VkImage src)
 	// acquired image.
 	cmd->flush();
 
+	if (hold_present && m_held_generated_count < std::size(m_held_generated_presents))
+	{
+		// Goes out from present_after_generated, in order, ahead of the real frame it leads into.
+		m_held_generated_presents[m_held_generated_count++] = { present_sem, image };
+		return cmd;
+	}
+
 	m_swapchain->present(present_sem, image);
 	return cmd;
 }
 
-void VKGSRender::present(vk::frame_context_t *ctx)
+void VKGSRender::present_after_generated(bool wait)
+{
+	vk::frame_context_t* const ctx = m_present_after_generated;
+
+	if (!ctx)
+	{
+		return;
+	}
+
+	const u64 now = get_system_time();
+
+	if (wait)
+	{
+		for (u32 i = 0; i < ctx->framegen_cb_count; ++i)
+		{
+			// A buffer the ring has reset since was waited for by that reset.
+			if (ctx->framegen_cbs[i]->reset_id == m_present_after_generated_ids[i])
+			{
+				ctx->framegen_cbs[i]->wait(FRAME_PRESENT_TIMEOUT);
+			}
+		}
+
+		m_held_presents_forced++;
+		m_held_presents_forced_us += get_system_time() - now;
+	}
+	else
+	{
+		// Polled from the RSX thread's idle and wait loops, which can come round every few
+		// microseconds; one fence query per 100us is plenty for a present. Never from inside a
+		// flush, which is the one state the local task refuses to run in either.
+		if (now - m_present_after_generated_poll < 100 || (m_queue_status & flush_queue_state::flushing))
+		{
+			return;
+		}
+
+		m_present_after_generated_poll = now;
+
+		for (u32 i = 0; i < ctx->framegen_cb_count; ++i)
+		{
+			if (ctx->framegen_cbs[i]->reset_id == m_present_after_generated_ids[i] &&
+				!ctx->framegen_cbs[i]->poke())
+			{
+				return;
+			}
+		}
+
+		m_held_presents_polled++;
+	}
+
+	m_present_after_generated = nullptr;
+
+	// Same order the unheld path presents in: the generated frames, then the real frame they lead
+	// into. The blits behind all of them are finished, so none of these presents waits.
+	if (m_held_generated_count)
+	{
+		if (!swapchain_unavailable)
+		{
+			vk::acquire_global_submit_lock();
+
+			for (u32 i = 0; i < m_held_generated_count; ++i)
+			{
+				m_swapchain->present(m_held_generated_presents[i].semaphore, m_held_generated_presents[i].image);
+			}
+
+			vk::release_global_submit_lock();
+		}
+
+		m_held_generated_count = 0;
+	}
+
+	present(ctx, true);
+
+	if (!m_held_presents_window)
+	{
+		m_held_presents_window = now;
+	}
+	else if (now - m_held_presents_window >= 10'000'000)
+	{
+		rsx_log.notice("Frame generation: %u real frames went out as soon as their generated frames finished, %u at the next flip (%.1f ms waited there), in the last %.0f s.",
+			m_held_presents_polled, m_held_presents_forced, m_held_presents_forced_us / 1000.,
+			(now - m_held_presents_window) / 1'000'000.);
+
+		m_held_presents_window = now;
+		m_held_presents_polled = m_held_presents_forced = 0;
+		m_held_presents_forced_us = 0;
+	}
+}
+
+void VKGSRender::on_fifo_idle()
+{
+	if (m_present_after_generated)
+	{
+		present_after_generated(false);
+	}
+}
+
+void VKGSRender::present(vk::frame_context_t *ctx, bool lock_queue)
 {
 	// Both of these are torn down by frame_context_cleanup, and frame generation's deferred
 	// present is the one caller that can hold a context across the throttle that reclaims them.
@@ -568,7 +860,21 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 
 	if (!swapchain_unavailable)
 	{
-		switch (VkResult error = m_swapchain->present(ctx->present_wait_semaphore, ctx->present_image))
+		// A present frame generation held back goes out mid-frame, while the offloader may be
+		// submitting the next frame's work to this same queue, so it takes the lock the queue's
+		// other users take. Only after the flush above: that can wait on the offloader, and the
+		// offloader on this lock.
+		if (lock_queue) vk::acquire_global_submit_lock();
+		VkResult present_result;
+		{
+			// Its own bucket: it was charged to whatever method called flip, and on some drivers
+			// the window system holds the RSX thread here until GPU work finishes.
+			RSX_PROF_SCOPE(queue_present);
+			present_result = m_swapchain->present(ctx->present_wait_semaphore, ctx->present_image);
+		}
+		if (lock_queue) vk::release_global_submit_lock();
+
+		switch (VkResult error = present_result)
 		{
 		case VK_SUCCESS:
 			m_suboptimal_present_count = 0;
@@ -594,6 +900,19 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 			// be far worse than the problem. So act on it only once it has persisted, and only once
 			// per surface size -- a rebuild that does not clear the condition must not be retried
 			// forever.
+			// Turning the device from one landscape to the other keeps the size, so nothing else
+			// rebuilds for it, and a swapchain pre-rotated for the old turn leaves the compositor
+			// turning every frame again. Rebuild for the new turn at once. Asked only while
+			// pre-rotation is allowed; a turn it does not apply (270, see swapchain.cpp) was what the
+			// surface asked for at build time too, so it does not read as a change.
+			if (m_swapchain_prerotation && m_swapchain->surface_rotation_changed())
+			{
+				rsx_log.notice("Swapchain: the surface turned; rebuilding the swapchain for its new rotation.");
+				m_suboptimal_present_count = 0;
+				should_reinitialize_swapchain = true;
+				break;
+			}
+
 			if (++m_suboptimal_present_count > 8 && m_suboptimal_handled_at != m_swapchain_dims.width)
 			{
 				m_suboptimal_handled_at = m_swapchain_dims.width;
@@ -655,6 +974,9 @@ void VKGSRender::advance_queued_frames()
 	// Run video memory balancer
 	m_device->rebalance_memory_type_usage();
 	vk::vmm_check_memory_usage();
+#ifdef __APPLE__
+	enforce_texture_cache_quota();
+#endif
 
 	if (const auto resources = res())
 	{
@@ -673,6 +995,27 @@ void VKGSRender::advance_queued_frames()
 		resources->vertex_cache->purge();
 	}
 	m_current_frame->tag_frame_end();
+
+	// With the RSX Profiler on, every 5 s: the GPU memory this renderer holds by pool. Next to the
+	// process RSS in the Performance Sensor lines, it says whether memory that keeps growing is ours
+	// (these grow too) or the driver's (these stay flat).
+	if (rsx::prof::enabled())
+	{
+		static u64 s_next_vmm_log = 0;
+		if (const u64 now = get_system_time(); now >= s_next_vmm_log)
+		{
+			s_next_vmm_log = now + 5'000'000;
+			constexpr double mb = 1024. * 1024.;
+			rsx_log.notice("[vmm] GPU memory held: surfaces %.0f MB, textures %.0f MB, system %.0f MB, scratch %.0f MB, swapchain %.0f MB; %llu allocations, %llu samplers",
+				vk::vmm_get_application_pool_usage(VMM_ALLOCATION_POOL_SURFACE_CACHE) / mb,
+				vk::vmm_get_application_pool_usage(VMM_ALLOCATION_POOL_TEXTURE_CACHE) / mb,
+				vk::vmm_get_application_pool_usage(VMM_ALLOCATION_POOL_SYSTEM) / mb,
+				vk::vmm_get_application_pool_usage(VMM_ALLOCATION_POOL_SCRATCH) / mb,
+				vk::vmm_get_application_pool_usage(VMM_ALLOCATION_POOL_SWAPCHAIN) / mb,
+				vk::vmm_get_allocation_count(),
+				vk::vmm_get_application_pool_usage(VMM_ALLOCATION_POOL_SAMPLER));
+		}
+	}
 
 	// Throttle here rather than by accident.
 	//
@@ -695,7 +1038,12 @@ void VKGSRender::advance_queued_frames()
 	// VK_ERROR_OUT_OF_DEVICE_MEMORY, which on this GPU means system memory, shared with
 	// everything else on a handheld. Under pressure, fall back to the single frame this used
 	// to run with: slower, and slower is recoverable.
+#ifdef __APPLE__
+	// VMA pressure only: iOS headroom pressure already evicts caches every flip
+	const u32 depth_limit = (vk::vmm_determine_memory_load_severity(false) > rsx::problem_severity::low)
+#else
 	const u32 depth_limit = (vk::vmm_determine_memory_load_severity() > rsx::problem_severity::low)
+#endif
 		? 2u
 		: std::max(m_max_async_frames, 2u);
 
@@ -848,6 +1196,12 @@ void VKGSRender::queue_swap_request()
 		m_swapchain->end_frame(*m_current_command_buffer, m_current_frame->present_image);
 		if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_flush_sites[14]++; close_and_submit_command_buffer();
 	}
+	else if (m_swapchain->is_offscreen())
+	{
+		// ZeroFG owns the window. Nothing was acquired from a presentation engine, so there is no
+		// semaphore to wait on or signal; the frame's own fence is all that retires it.
+		if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_flush_sites[14]++; close_and_submit_command_buffer();
+	}
 	else
 	{
 		if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_flush_sites[15]++; close_and_submit_command_buffer(nullptr,
@@ -860,9 +1214,23 @@ void VKGSRender::queue_swap_request()
 	//
 	// Nothing may interpolate from it before this point. The capture becomes readable when the
 	// command buffer carrying it is submitted, and queue submission order -- not a cross-device
-	// handshake -- is what orders the interpolation after it. (See the note ~20 lines below: the
-	// passes run on OUR device and OUR graphics queue.)
+	// handshake -- is what orders the interpolation after it. (See the notes below: the passes run
+	// on OUR device and OUR graphics queue, and with Multithreaded RSX the submit above has only
+	// handed this frame to the offloader thread so far.)
 	vk::frame_gen::commit_capture();
+
+	if (m_zerofg_captured)
+	{
+		// ZeroFG copies the frame out of the staging image with a submit of its own, on this queue,
+		// "after the frame". With multithreaded RSX this frame's submit may still sit with the offloader,
+		// so wait for it to reach the queue first (present() does the same before it presents). ZeroFG
+		// takes the lock the queue's other users take around its submits only: publishing may wait for
+		// ZeroFG's buffers (its Source backpressure), which must hold this thread alone, not every
+		// thread that submits.
+		m_zerofg_captured = false;
+		m_current_frame->swap_command_buffer->flush();
+		VKZeroFG::PublishCapturedFrame();
+	}
 
 	if (framegen_frames && !m_framegen_pipelined)
 	{
@@ -880,8 +1248,31 @@ void VKGSRender::queue_swap_request()
 		// that same queue. Vulkan orders submissions on a queue, so the interpolation cannot
 		// begin before the frame it reads has finished -- the guarantee the wait was buying is
 		// now free.
+		//
+		// That needs this frame's command buffer on the queue first, and with Multithreaded RSX the
+		// submit above has only handed it to the offloader thread, while generate() calls
+		// vkQueueSubmit itself, on this thread. Its passes could then reach the queue first and read
+		// the image before this frame was drawn into it. So generate() waits for this command buffer
+		// to reach the queue right before its own submit, once its passes are recorded, and then
+		// submits under the global submit lock, like every other thread that submits to this queue.
+		// The capture is in this command buffer or in one handed over ahead of it, and the offloader
+		// submits in order, so this one covers it. Without Multithreaded RSX it went out inline, and
+		// flush() returns at once.
+		//
+		// The wait is not a new one: present() below, or the flush after the first generated frame's
+		// blit, waits for the offloader to get past this command buffer anyway; it only moves ahead
+		// of the passes' submit. Nor does it depend on this thread: close_and_submit_command_buffer
+		// drained the offloader's copy jobs before handing the buffer over (dma_manager::sync; when
+		// it could not, it submitted inline), so what is left for the offloader is vkQueueSubmit
+		// under the global submit lock, which is only ever held around queue and device calls.
 		retire_generated_blits();
-		generated = vk::frame_gen::generate(*m_device);
+
+		const auto wait_for_frame_submit = [cb = m_current_frame->swap_command_buffer]()
+		{
+			cb->flush();
+		};
+
+		generated = vk::frame_gen::generate(*m_device, wait_for_frame_submit);
 	}
 
 	// Present the generated frames before the real one.
@@ -915,9 +1306,45 @@ void VKGSRender::queue_swap_request()
 	// reclaims what they drew their overlays from.
 	m_current_frame->framegen_cb_count = 0;
 
+	// Hold every present of this flip after the first generated one, real frame included, until
+	// the GPU has finished the generated frames.
+	//
+	// Android lets a producer have two buffers queued and makes the third queueBuffer wait for the
+	// one before it to finish rendering ("Throttling EGL Production" in BufferQueueProducer, which
+	// the Vulkan swapchain connects through as well). A generated frame and the real frame it leads
+	// into are queued back to back, and the generated one is only finished once this frame's whole
+	// GPU frame and the interpolation behind it are. So the real frame's present sat in that wait,
+	// on the RSX thread, every frame: profiled on the Odin 3 in Web of Shadows it was 40% of the
+	// RSX thread's time, and with the RSX parked the game could not feed it the next frame. That
+	// is the wait removed further down ("The CPU wait that used to be here is GONE"), back through
+	// the window system instead of through our own fence.
+	//
+	// Held, the RSX thread goes straight on with the next frame, and the presents go out from its
+	// idle and wait loops the moment the blits are done (present_after_generated). Nothing reaches
+	// the screen later than before: the display could not show the frame before the GPU finished
+	// it anyway. ARMSX3_FG_PRESENT_WAIT=1 presents straight away, as before.
+	static const bool s_hold_presents = []
+	{
+		const char* env = std::getenv("ARMSX3_FG_PRESENT_WAIT");
+		const bool hold = !(env && env[0] == '1');
+		rsx_log.notice("Frame generation: %s", hold
+			? "the real frame is presented once its generated frames finish on the GPU, without the RSX thread waiting for them."
+			: "the real frame is presented straight away and the RSX thread waits for the GPU (ARMSX3_FG_PRESENT_WAIT=1).");
+		return hold;
+	}();
+
+	const bool hold_presents = s_hold_presents && !m_framegen_pipelined;
+
+	// The previous flip's held frames go out ahead of this flip's. present_frame has done this
+	// already; repeated so the order cannot depend on it.
+	present_after_generated(true);
+
 	for (u32 i = 0; i < generated; ++i)
 	{
-		auto* cb = present_generated_frame(vk::frame_gen::generated_image(i));
+		// The first one that goes out queues behind the previous real frame, which is long finished,
+		// so it is presented now. Every later one queues behind a frame of this flip.
+		auto* cb = present_generated_frame(vk::frame_gen::generated_image(i),
+			hold_presents && m_current_frame->framegen_cb_count > 0);
 
 		if (cb) { s_fg_shown++; } else { s_fg_dropped++; }
 
@@ -987,8 +1414,25 @@ void VKGSRender::queue_swap_request()
 			m_deferred_present_frame = nullptr;
 		}
 
-		// Set up a present request for this frame as well
-		present(m_current_frame);
+		if (hold_presents && m_current_frame->framegen_cb_count)
+		{
+			// Held: see above the generated presents. Kept in its context, which nothing reclaims
+			// without presenting it first (frame_context_cleanup), and the next flip presents it
+			// before anything of its own at the latest.
+			m_present_after_generated = m_current_frame;
+
+			for (u32 i = 0; i < m_current_frame->framegen_cb_count; ++i)
+			{
+				m_present_after_generated_ids[i] = m_current_frame->framegen_cbs[i]->reset_id;
+			}
+
+			m_present_after_generated_poll = 0;
+		}
+		else
+		{
+			// Set up a present request for this frame as well
+			present(m_current_frame);
+		}
 	}
 
 	// Grab next cb in line and make it usable
@@ -1024,6 +1468,14 @@ void VKGSRender::queue_swap_request()
 void VKGSRender::frame_context_cleanup(vk::frame_context_t *ctx)
 {
 	ensure(ctx->swap_command_buffer);
+
+	// A frame still held for frame generation goes out before anything of it is reclaimed. Here
+	// rather than at the callers because every reclaim path comes through here, including the one
+	// the pipelined attempt above never found: check_present_status, from a hard sync mid-frame.
+	if (ctx == m_present_after_generated) [[unlikely]]
+	{
+		present_after_generated(true);
+	}
 
 	if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_frame_cleanups++;
 
@@ -1251,12 +1703,56 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		return false;
 	}
 
+	// The previous frame, if frame generation is still holding it, goes out before this one starts.
+	// Normally its blits finished long ago and it went out from the idle loop; waiting here means
+	// the GPU is a whole frame behind, which is the wait the game should feel.
+	present_after_generated(true);
+
+	// Serviced before the swapchain checks below, so it also runs while the surface is gone
+	// (the app was just sent to the background and the frame will not be presented).
+	if (g_flush_pipeline_cache_requested.exchange(false)) [[unlikely]]
+	{
+		m_device->flush_pipeline_cache();
+		g_pipeline_cache_flush_generation++;
+	}
+
 	if (!info.emu_flip)
 	{
 		// Native UI flips are requested from the local task. Submit outstanding work first.
 		if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_flush_sites[8]++; flush_command_queue(true);
 	}
 
+#ifdef __APPLE__
+	if (m_async_skipped_draws)
+	{
+		rsx_log.notice("vk: %u of %u draws skipped waiting for an async pipeline (tiny fragment program %u, first write to a target %u)",
+			m_async_skipped_draws, info.stats.draw_calls, m_async_skipped_tiny, m_async_skipped_first_write);
+		m_async_skipped_draws = 0;
+		m_async_skipped_tiny = 0;
+		m_async_skipped_first_write = 0;
+	}
+
+	if (const u32 jobs = vk::g_pipe_compile_stats.jobs.exchange(0); m_program_misses || jobs)
+	{
+		const u64 job_us = vk::g_pipe_compile_stats.total_us.exchange(0);
+		const u64 job_max_us = vk::g_pipe_compile_stats.max_us.exchange(0);
+		const u32 job_max_qos = vk::g_pipe_compile_stats.max_qos.exchange(0);
+
+		rsx_log.notice("vk: frame compile time: RSX thread %llu ms in %u missed program loads (max %llu ms), %u built inline (%u tiny, %llu ms, max %llu ms); workers %u pipelines in %llu ms (max %llu ms at QoS 0x%x)",
+			m_program_miss_us / 1000, m_program_misses, m_program_miss_max_us / 1000,
+			m_program_inline, m_program_inline_tiny, m_program_inline_us / 1000, m_program_inline_max_us / 1000,
+			jobs, job_us / 1000, job_max_us / 1000, job_max_qos);
+
+		m_program_misses = 0;
+		m_program_miss_us = 0;
+		m_program_miss_max_us = 0;
+		m_program_inline = 0;
+		m_program_inline_tiny = 0;
+		m_program_inline_us = 0;
+		m_program_inline_max_us = 0;
+	}
+
+#endif
 	// Frame dumps (VKFrameDump.cpp) start, wait and finish on flips.
 	frame_dump_on_flip(info);
 
@@ -1336,6 +1832,9 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 	}
 
+	// ZeroFG (Main Surface Authority): who holds the window this flip. May ask for a rebuild below.
+	zerofg_update_authority();
+
 	// Check swapchain condition/status
 	if (!m_swapchain->supports_automatic_wm_reports())
 	{
@@ -1367,7 +1866,13 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	// first swapchain exists, and can be switched in-game, so it ran in MAILBOX: the real frame
 	// presented right after each generated one replaced it, and measured on the Odin 3 only 51 of
 	// 60 refreshes showed a new frame. Rebuild on a change, as for VSync.
-	if (m_swapchain_framegen != (g_cfg.video.frame_generation != frame_generation_mode::off))
+	if (m_swapchain_framegen != lsfg_wanted())
+	{
+		swapchain_unavailable = true;
+	}
+
+	// Pre-rotation is decided when the swapchain is built too (swapchain.cpp): rebuild on a change.
+	if (m_swapchain_prerotation != !g_cfg.video.disable_swapchain_prerotation)
 	{
 		swapchain_unavailable = true;
 	}
@@ -1474,6 +1979,8 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	// Scan memory for required data. This is done early to optimize waiting for the driver image acquire below.
 	vk::viewable_image* image_to_flip = nullptr;
 	vk::viewable_image* image_to_flip2 = nullptr;
+	// ARMSX3 Cardboard VR: the game drew both eyes of a stereo pair into the one image_to_flip.
+	bool stereo_single_image = false;
 
 	if (res() && info.buffer < m_ctx->display_buffers_count && buffer_width && buffer_height)
 	{
@@ -1525,6 +2032,7 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 				// Account for possible insets
 				const auto [unused2, scaled_buffer_height] = rsx::apply_resolution_scale<true>(RSX(m_ctx)->resolution_scaling_config, RSX_SURFACE_DIMENSION_IGNORED, buffer_height);
 				buffer_height = std::min<u32>(image_to_flip->height() - min_expected_height, scaled_buffer_height);
+				stereo_single_image = true;
 			}
 		}
 
@@ -1535,6 +2043,32 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	if (info.emu_flip)
 	{
 		RSX(m_ctx)->display_ctrl().evaluate_cpu_usage_reduction_limits();
+	}
+
+	// Send the frame's rendering to the GPU before the swapchain image is acquired.
+	//
+	// The submit that carries the present copy waits on the acquire semaphore, and a semaphore wait
+	// holds every command of its submit at the stages it names, not just the ones that touch the
+	// swapchain image. Nothing flushed this title's frame earlier, so all of its draws went out in
+	// that one submit and waited for the display to give an image back. On MaliSX2's job manager
+	// (arch 7 and 9) a wait that includes the transfer stage holds both the vertex/tiler and the
+	// fragment jobs (malisx2 src/vk/mali_jm_queue.c), so the GPU could not start a frame before the
+	// display released an image and frames stopped overlapping: Pinball on a G57 spent 14 ms of each
+	// flip blocked and ran at 39 fps where the system driver ran at 60. Submitted here, the draws run
+	// while we acquire, and only the present copy waits. One extra submit a frame.
+	//
+	// MaliSX2 only until it is measured elsewhere. ARMSX3_SPLIT_PRESENT=1 turns it on for every
+	// driver, =0 turns it off.
+	static const int s_split_present = []
+	{
+		const char* env = std::getenv("ARMSX3_SPLIT_PRESENT");
+		return env && (env[0] == '0' || env[0] == '1') ? env[0] - '0' : -1;
+	}();
+
+	if ((s_split_present == 1 || (s_split_present == -1 && m_device->get_malisx2())) &&
+		!m_swapchain->is_headless() && !m_swapchain->is_offscreen())
+	{
+		flush_command_queue();
 	}
 
 	// Prepare surface for new frame. Set no timeout here so that we wait for the next image if need be
@@ -1656,15 +2190,53 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 
 	// Calculate output dimensions. Done after swapchain acquisition in case it was recreated.
 	areai aspect_ratio;
+	// Vertical Stretch (below) keeps the picture's top edge where the render position moved it.
+	bool stretch_from_top = false;
 	if (!g_cfg.video.stretch_to_display_area)
 	{
-		const auto converted = rsx::apply_render_position(
-			avconfig.aspect_convert_region({ buffer_width, buffer_height }, m_swapchain_dims), m_swapchain_dims);
+		const auto fitted = avconfig.aspect_convert_region({ buffer_width, buffer_height }, m_swapchain_dims);
+		const auto converted = rsx::apply_render_position(fitted, m_swapchain_dims);
 		aspect_ratio = static_cast<areai>(converted);
+		stretch_from_top = converted.y1 != fitted.y1;
 	}
 	else
 	{
 		aspect_ratio = { 0, 0, s32(m_swapchain_dims.width), s32(m_swapchain_dims.height) };
+	}
+
+	// Cardboard VR: the picture twice, one in each half of the screen, for a phone in a VR headset
+	// (the ARMSX2 community asked for PPSSPP's mode). Each picture is fitted to its half exactly as
+	// the whole picture is fitted to the window, scaled to the chosen size, then moved apart or
+	// together across the space beside it and up or down. Only with a game image: the screens
+	// drawn without one (the compile banner, a cleared frame) stay as they are.
+	const u32 cardboard = g_cardboard_vr.load();
+	const bool cardboard_on = (cardboard & 0x8000'0000u) && image_to_flip && m_swapchain_dims.width >= 2;
+	areai cardboard_eye[2]{};
+
+	if (cardboard_on)
+	{
+		const s32 half = s32(m_swapchain_dims.width) / 2;
+		const s32 height = s32(m_swapchain_dims.height);
+		const s32 size = s32(cardboard & 0xff);
+		const s32 spacing = s32((cardboard >> 8) & 0xff) - 128;
+		const s32 vertical = s32((cardboard >> 16) & 0xff) - 128;
+
+		areai fit = { 0, 0, half, height };
+
+		if (!g_cfg.video.stretch_to_display_area)
+		{
+			fit = static_cast<areai>(avconfig.aspect_convert_region({ buffer_width, buffer_height }, { u32(half), u32(height) }));
+		}
+
+		const s32 w = std::max(1, fit.width() * size / 100);
+		const s32 h = std::max(1, fit.height() * size / 100);
+		const s32 room_x = std::max(0, half - w) / 2;
+		const s32 room_y = std::max(0, height - h) / 2;
+		const s32 shift_x = room_x * spacing / 100;
+		const s32 y = room_y - room_y * vertical / 100;
+
+		cardboard_eye[0] = { room_x - shift_x, y, room_x - shift_x + w, y + h };
+		cardboard_eye[1] = { half + room_x + shift_x, y, half + room_x + shift_x + w, y + h };
 	}
 
 	// Blit contents to screen..
@@ -1689,12 +2261,59 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		? present_layout
 		: VK_IMAGE_LAYOUT_UNDEFINED;
 
+	// Pre-rotation (swapchain_WSI::init). A turned swapchain's images are the window turned on its
+	// side. Everything below assembles the frame exactly as it always has, in the window's own
+	// shape, but into m_prerotation_frame; the frame is turned into the swapchain image as the last
+	// pass before the present. So no writer below (clear, blit, upscalers, calibration, overlays,
+	// frame dump) changes at all. Frame generation is the one thing that moves: see the turn.
+	const u32 pre_rotation = m_swapchain->is_headless() ? 0u : m_swapchain->get_pre_rotation();
+	const VkImage swapchain_image = target_image;
+
+	if (pre_rotation)
+	{
+		// The size every framebuffer and region below is cut to.
+		const u32 frame_w = m_swapchain_dims.width;
+		const u32 frame_h = m_swapchain_dims.height;
+		const VkFormat frame_format = m_swapchain->get_surface_format();
+
+		if (m_prerotation_frame &&
+			(m_prerotation_frame->width() != frame_w || m_prerotation_frame->height() != frame_h || m_prerotation_frame->format() != frame_format))
+		{
+			vk::remove_framebuffers_with_image(m_prerotation_frame->value);
+			vk::get_resource_manager()->dispose(m_prerotation_frame);
+		}
+
+		if (!m_prerotation_frame)
+		{
+			m_prerotation_frame = std::make_unique<vk::viewable_image>(*m_device, m_device->get_memory_mapping().device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+				VK_IMAGE_TYPE_2D, frame_format, frame_w, frame_h, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL,
+				VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+				0, VMM_ALLOCATION_POOL_SYSTEM);
+		}
+
+		target_image = m_prerotation_frame->value;
+
+		// The last flip's turn read this image (fragment shader) and its frame dump may have copied
+		// it (transfer). The first write below starts from UNDEFINED, which waits for nothing, so
+		// order it after those reads here.
+		vk::insert_global_memory_barrier(*m_current_command_buffer,
+			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+			VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+	}
+
 	VkRenderPass single_target_pass = VK_NULL_HANDLE;
 	vk::framebuffer_holder* direct_fbo = nullptr;
 	rsx::simple_array<vk::viewable_image*> calibration_src;
 
 	const auto overlay_manager = RSX(m_ctx)->overlay_manager();
 	const bool has_overlay = (overlay_manager && overlay_manager->has_visible());
+#ifdef __APPLE__
+	// Frames the GPU finished since the last flip go to the recorder first, so it does not ask for one it already has.
+	recording_readback_drain();
+#endif
 	const bool user_asked_for_screenshot = g_user_asked_for_screenshot.exchange(false);
 	// Remote play takes the recording hook too, but reads frames back on its own path (below).
 	const u32 remote_play_max_size = g_remote_play_max_size.load();
@@ -1702,7 +2321,11 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	const bool user_is_recording = !remote_play_max_size && (g_recording_mode != recording_mode::stopped && m_frame->can_consume_frame());
 	const bool need_media_capture = user_asked_for_screenshot || user_is_recording;
 
+#ifdef __APPLE__
+	const auto render_overlays = [&](vk::framebuffer_holder* fbo, const areau& area, bool advance = true)
+#else
 	const auto render_overlays = [&](vk::framebuffer_holder* fbo, const areau& area)
+#endif
 	{
 		if (!has_overlay) return;
 
@@ -1714,7 +2337,34 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		for (const auto& view : overlay_manager->get_views())
 		{
 			const areau render_area = view->use_window_space ? display_area : area;
+#ifdef __APPLE__
+			ui_renderer->run(*m_current_command_buffer, render_area, fbo, single_target_pass, m_texture_upload_buffer_ring_info, *view.get(), advance);
+#else
 			ui_renderer->run(*m_current_command_buffer, render_area, fbo, single_target_pass, m_texture_upload_buffer_ring_info, *view.get());
+#endif
+		}
+	};
+
+	// As render_overlays, once per eye. The second eye draws without stepping the overlays
+	// (advance = false), so the performance overlay still counts each frame once.
+	const auto render_overlays_cardboard = [&](vk::framebuffer_holder* fbo)
+	{
+		if (!has_overlay) return;
+
+		auto ui_renderer = vk::get_overlay_pass<vk::ui_overlay_renderer>();
+		std::lock_guard lock(*overlay_manager);
+
+		const areau display_area = {0, 0, static_cast<u32>(m_swapchain_dims.width), static_cast<u32>(m_swapchain_dims.height)};
+		for (const auto& view : overlay_manager->get_views())
+		{
+			if (view->use_window_space)
+			{
+				ui_renderer->run(*m_current_command_buffer, display_area, fbo, single_target_pass, m_texture_upload_buffer_ring_info, *view.get());
+				continue;
+			}
+
+			ui_renderer->run(*m_current_command_buffer, areau(cardboard_eye[0]), fbo, single_target_pass, m_texture_upload_buffer_ring_info, *view.get());
+			ui_renderer->run(*m_current_command_buffer, areau(cardboard_eye[1]), fbo, single_target_pass, m_texture_upload_buffer_ring_info, *view.get(), false);
 		}
 	};
 
@@ -1729,12 +2379,33 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 
 	// WARNING: We have to do this here. We cannot touch the acquired image on the CB and then do a hard sync on it before it is submitted to the presentation engine.
 	// That introduces a WRITE_AFTER_PRESENT (from the previous present) when we later try to present on a different CB
+#ifdef __APPLE__
+	// A recorded frame goes to a readback slot, and is dropped when none is free; a screenshot still waits for the GPU.
+	recording_readback_slot* readback_slot = nullptr;
+	if (image_to_flip && user_is_recording && !user_asked_for_screenshot)
+	{
+		readback_slot = recording_readback_acquire(usz{buffer_height} * buffer_width * 4);
+	}
+
+	if (image_to_flip && need_media_capture && (user_asked_for_screenshot || readback_slot))
+#else
 	if (image_to_flip && need_media_capture)
+#endif
 	{
 		const usz sshot_size = buffer_height * buffer_width * 4;
 
+#ifdef __APPLE__
+		std::unique_ptr<vk::buffer> sshot_owned;
+		if (!readback_slot)
+		{
+			sshot_owned = std::make_unique<vk::buffer>(*m_device, utils::align(sshot_size, 0x100000), m_device->get_memory_mapping().host_visible_coherent,
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
+		}
+		vk::buffer& sshot_vkbuf = readback_slot ? *readback_slot->buffer : *sshot_owned;
+#else
 		vk::buffer sshot_vkbuf(*m_device, utils::align(sshot_size, 0x100000), m_device->get_memory_mapping().host_visible_coherent,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
+#endif
 
 		VkBufferImageCopy copy_info{};
 		copy_info.bufferOffset = 0;
@@ -1796,7 +2467,12 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 
 			vk::framebuffer_holder* sshot_fbo = vk::get_framebuffer(*m_device, buffer_width, buffer_height, VK_FALSE, single_target_pass, { m_overlay_recording_img.get() });
 			sshot_fbo->add_ref();
+#ifdef __APPLE__
+			// The screen's draw later in this flip steps the overlays; stepping them here too doubled the performance overlay's FPS.
+			render_overlays(sshot_fbo, areau(rect), false);
+#else
 			render_overlays(sshot_fbo, areau(rect));
+#endif
 			sshot_fbo->release();
 
 			image_to_copy = m_overlay_recording_img.get();
@@ -1806,11 +2482,23 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		vk::copy_image_to_buffer(*m_current_command_buffer, image_to_copy, &sshot_vkbuf, copy_info);
 		image_to_copy->pop_layout(*m_current_command_buffer);
 
+#ifdef __APPLE__
+		if (readback_slot)
+		{
+			recording_readback_queue(*readback_slot, buffer_width, buffer_height, image_to_copy->format() == VK_FORMAT_B8G8R8A8_UNORM);
+		}
+		else
+		{
+#endif
 		// We need to disable the driver manager temporarily as this next section is out of sequence.
 		// We're not supposed to be halting the GPU here and we certainly do not want to run driver management as we will end up deleting temp resources too early.
 		auto& driver_manager = g_fxo->get<vk::driver_manager_thread>();
 		driver_manager.set_enabled(false);
 
+#if defined(__APPLE__) || defined(__ANDROID__)
+		// Keep the disposed present source alive past this hard sync, as VKGSRender does before its async flush
+		vk::get_resource_manager()->push_down_current_scope();
+#endif
 		if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_flush_sites[18]++; flush_command_queue(true);
 		const auto src = sshot_vkbuf.map(0, sshot_size);
 		std::vector<u8> sshot_frame(sshot_size);
@@ -1819,6 +2507,10 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 
 		// Restore the driver manager state to keep things from crashing...
 		driver_manager.set_enabled(true);
+#ifdef __APPLE__
+		// The disabled manager dropped this sync's completions; without them a recording never frees what it disposes.
+		driver_manager.notify_completed(vk::last_completed_event_id());
+#endif
 
 		const bool is_bgra = image_to_copy->format() == VK_FORMAT_B8G8R8A8_UNORM;
 		if (user_asked_for_screenshot)
@@ -1829,7 +2521,122 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		{
 			m_frame->present_frame(std::move(sshot_frame), buffer_width * 4, buffer_width, buffer_height, is_bgra);
 		}
+#ifdef __APPLE__
+		}
+#endif
 	}
+
+	// Vertical Stretch (Emu/RSX/vertical_stretch.h): the picture taller or shorter than the fit makes
+	// it. Everything below draws it into the stretched rect; RPCS3's overlays (performance overlay,
+	// dialogs, trophies) keep the fitted one, so their text keeps its shape. Not in Cardboard VR, which
+	// lays out its own two pictures, nor in stereo 3D, whose pair the calibration pass composes from
+	// whole images. The screenshot, recording and remote play above take the picture as the game drew it.
+	const areai overlay_area = aspect_ratio;
+	const u32 vertical_stretch = std::clamp<u32>(g_vertical_stretch.load(), 10, 300);
+
+	if (vertical_stretch != 100 && image_to_flip && !cardboard_on && !avconfig.stereo_enabled)
+	{
+		const auto stretch = rsx::stretch_vertically(aspect_ratio, vertical_stretch, stretch_from_top,
+			s32(m_swapchain_dims.height), buffer_height);
+
+		if (stretch.cut_y1 || stretch.cut_y2)
+		{
+			// Past the window's top or bottom: the rows still on it go into an image of their own, which
+			// every output path below takes whole, as it takes the game's image. A blit has to land inside
+			// the window, the calibration and FSR passes read their source from its corner, and frame
+			// generation takes (0, 0, width, height) of it. y1 is the window's top here, and the picture's.
+			const u32 rows = buffer_height - stretch.cut_y1 - stretch.cut_y2;
+			const VkFormat format = image_to_flip->format();
+
+			if (m_vertical_stretch_rows &&
+				(m_vertical_stretch_rows->width() != buffer_width || m_vertical_stretch_rows->height() != rows || m_vertical_stretch_rows->format() != format))
+			{
+				vk::remove_framebuffers_with_image(m_vertical_stretch_rows->value);
+				vk::get_resource_manager()->dispose(m_vertical_stretch_rows);
+			}
+
+			if (!m_vertical_stretch_rows)
+			{
+				m_vertical_stretch_rows = std::make_unique<vk::viewable_image>(*m_device, m_device->get_memory_mapping().device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+					VK_IMAGE_TYPE_2D, format, buffer_width, rows, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+					VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL,
+					VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+					0, VMM_ALLOCATION_POOL_SYSTEM);
+			}
+
+			// The last flip read this image (a blit, a shader, a compute upscaler or frame generation's
+			// copy) and the copy below overwrites it, so order the copy after those reads.
+			vk::insert_global_memory_barrier(*m_current_command_buffer,
+				VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+				VK_ACCESS_TRANSFER_WRITE_BIT);
+
+			m_vertical_stretch_rows->change_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+			vk::copy_image(*m_current_command_buffer, image_to_flip, m_vertical_stretch_rows.get(),
+				areai{ 0, s32(stretch.cut_y1), s32(buffer_width), s32(stretch.cut_y1 + rows) },
+				areai{ 0, 0, s32(buffer_width), s32(rows) });
+
+			image_to_flip = m_vertical_stretch_rows.get();
+			buffer_height = rows;
+		}
+
+		aspect_ratio = stretch.visible;
+	}
+
+	// ZeroFG takes the game's own image, at the game's size, on the plain output path: no calibration
+	// pass, no stereo or Cardboard, and a blit upscaler (bilinear or nearest), which its Post repeats
+	// when it scales the frame into the same area. Generating from the upscaled screen instead cost
+	// the ratio of the two sizes (a 1280x720 game on a 2560x1200 window: 3.3x the pixels) for no
+	// detail the game drew. RPCS3's overlays go apart then (zerofg_overlay_layer below). The other
+	// output paths keep handing it the finished screen. Pre-rotation does not matter here: the game's
+	// image and the layer are upright, and ZeroFG's presenter turns its own output.
+	const output_scaling_mode zerofg_scaling = g_cfg.video.output_scaling.get();
+	// SGSR too: the Post runs the same shaders, compiled from the same sources, on every output, Real and generated.
+	u32 zerofg_upscaler = 0;
+#ifdef __ANDROID__
+	if (zerofg_scaling == output_scaling_mode::sgsr)
+		zerofg_upscaler = 1;
+	else if (zerofg_scaling == output_scaling_mode::sgsr_edge)
+		zerofg_upscaler = 2;
+#endif
+	VKZeroFG::GameFrame::OutputPath zerofg_output_path;
+	zerofg_output_path.gamma = avconfig.gamma;
+	zerofg_output_path.full_rgb = g_cfg.video.full_rgb_range_output.get();
+	zerofg_output_path.stereo = avconfig.stereo_enabled;
+	zerofg_output_path.cardboard = cardboard_on;
+	zerofg_output_path.has_game_image = image_to_flip != nullptr;
+	zerofg_output_path.scaler = static_cast<u32>(zerofg_scaling);
+	zerofg_output_path.scaler_supported = zerofg_scaling == output_scaling_mode::bilinear ||
+		zerofg_scaling == output_scaling_mode::nearest || zerofg_upscaler != 0;
+	// The game's gamma and the limited RGB range stay on the game's image in mono: the Post repeats the renderer's
+	// video-out calibration (VideoOutCalibrationPass.glsl) on every output. That pass samples linearly and skips SGSR
+	// (FSR alone runs before it, and FSR is not a scaler the Post has), so a calibrated frame goes to the Post as
+	// linear and without the upscaler, the way the renderer would have drawn it.
+	const bool zerofg_calibrated = !zerofg_output_path.full_rgb || !rsx::fcmp(zerofg_output_path.gamma, 1.f);
+	if (zerofg_calibrated)
+		zerofg_upscaler = 0;
+	const bool zerofg_game_path = !zerofg_output_path.cardboard && !zerofg_output_path.stereo &&
+		zerofg_output_path.scaler_supported;
+	const bool zerofg_game_frame = zerofg_output_path.has_game_image && zerofg_game_path;
+	// The game's picture size on that path, also for a present without a game image (a boot screen,
+	// handed over finished): the output resolution at the resolution scale, which the game's image
+	// will have. ZeroFG never generates past it (GameFrame::game_width).
+	u32 zerofg_game_w = 0;
+	u32 zerofg_game_h = 0;
+	const u32 zerofg_game_scale = zerofg_game_path ? static_cast<u32>(g_cfg.video.resolution_scale_percent) : 0;
+	if (zerofg_game_path)
+	{
+		if (image_to_flip)
+			std::tie(zerofg_game_w, zerofg_game_h) = std::make_tuple(buffer_width, buffer_height);
+		else
+			std::tie(zerofg_game_w, zerofg_game_h) = rsx::apply_resolution_scale<true>(
+				RSX(m_ctx)->resolution_scaling_config, static_cast<u16>(buffer_width), static_cast<u16>(buffer_height));
+	}
+	// ... and while its presenter owns the window, this renderer's offscreen image reaches no screen:
+	// nothing is cleared, scaled or drawn into it then (a frame dump still gets it whole).
+	const bool zerofg_screen_unused = zerofg_game_frame && m_swapchain->is_offscreen() && VKZeroFG::OwnsOutput() &&
+		VKZeroFG::WantsFrames() && !m_frame_dump.take_screen;
 
 	// Coverage, not just inset.
 	//
@@ -1848,9 +2655,9 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	// window where m_swapchain_dims lags the actual image size (Android rotation, a WSI
 	// currentExtent override). Exact-fit and stretch_to_display_area cases are unaffected, so the
 	// extra clear costs nothing in the normal path.
-	if (!image_to_flip || aspect_ratio.x1 || aspect_ratio.y1 ||
+	if (!zerofg_screen_unused && (!image_to_flip || cardboard_on || aspect_ratio.x1 || aspect_ratio.y1 ||
 		u32(aspect_ratio.x2) < m_swapchain->get_width() ||
-		u32(aspect_ratio.y2) < m_swapchain->get_height())
+		u32(aspect_ratio.y2) < m_swapchain->get_height()))
 	{
 		// Clear the window background to black
 		VkClearColorValue clear_black {};
@@ -1910,11 +2717,13 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		{
 			m_upscaler = std::make_unique<vk::fsr_upscale_pass>();
 		}
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
 		else if (m_output_scaling == output_scaling_mode::shader)
 		{
 			m_upscaler = std::make_unique<vk::librashader_upscale_pass>();
 		}
+#endif
+#ifdef __ANDROID__
 		else if (m_output_scaling == output_scaling_mode::sgsr)
 		{
 			m_upscaler = std::make_unique<vk::sgsr_upscale_pass>(false);
@@ -1930,7 +2739,63 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		}
 	}
 
-	if (image_to_flip)
+	if (cardboard_on)
+	{
+		// Each eye through the calibration pass: it samples its source, so the same picture can be
+		// drawn twice, and it applies gamma and the RGB range the same way the single picture gets
+		// them. A game drawing in stereo 3D gives each eye its own view (left, right) instead of
+		// the side-by-side or anaglyph composition the 3D modes make of the pair: from its two
+		// images, or from the two parts of its one image when it drew the pair into one.
+		//
+		// FSR scales the picture to the eye's size first, as for the whole picture on the
+		// calibration path; not for a pair in one image, which it would scale as one picture. The
+		// other upscalers (SGSR, RetroArch shaders) are not run in this mode: the pass filters the
+		// picture to each eye's size bilinearly.
+		const bool use_full_rgb_range_output = g_cfg.video.full_rgb_range_output.get();
+		const bool stereo_pair = avconfig.stereo_enabled && image_to_flip2;
+		const bool stereo_one_image = avconfig.stereo_enabled && stereo_single_image;
+		vk::viewable_image* eye_source[2] = { image_to_flip, stereo_pair ? image_to_flip2 : image_to_flip };
+
+		if (m_output_scaling == output_scaling_mode::fsr && !stereo_one_image)
+		{
+			VkImageBlit request = {};
+			request.srcSubresource = { image_to_flip->aspect(), 0, 0, 1 };
+			request.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+			request.srcOffsets[0] = { 0, 0, 0 };
+			request.srcOffsets[1] = { s32(buffer_width), s32(buffer_height), 1 };
+			request.dstOffsets[0] = { 0, 0, 0 };
+			request.dstOffsets[1] = { cardboard_eye[0].width(), cardboard_eye[0].height(), 1 };
+
+			eye_source[0] = m_upscaler->scale_output(*m_current_command_buffer, image_to_flip, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, request, UPSCALE_LEFT_VIEW);
+			eye_source[1] = stereo_pair
+				? m_upscaler->scale_output(*m_current_command_buffer, image_to_flip2, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, request, UPSCALE_RIGHT_VIEW)
+				: eye_source[0];
+		}
+
+		vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, subresource_range);
+		target_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+		const auto key = vk::get_renderpass_key(m_swapchain->get_surface_format());
+		single_target_pass = vk::get_renderpass(*m_device, key);
+		ensure(single_target_pass != VK_NULL_HANDLE);
+
+		direct_fbo = vk::get_framebuffer(*m_device, m_swapchain_dims.width, m_swapchain_dims.height, VK_FALSE, single_target_pass, m_swapchain->get_surface_format(), target_image);
+		direct_fbo->add_ref();
+
+		for (u32 eye = 0; eye < 2; ++eye)
+		{
+			rsx::simple_array<vk::viewable_image*> eye_src;
+			eye_src.push_back(eye_source[eye]);
+
+			vk::get_overlay_pass<vk::video_out_calibration_pass>()->run(
+				*m_current_command_buffer, areau(cardboard_eye[eye]), direct_fbo, eye_src,
+				avconfig.gamma, !use_full_rgb_range_output, false, single_target_pass,
+				stereo_one_image ? s32(eye) : -1);
+		}
+
+		direct_fbo->release();
+	}
+	else if (image_to_flip && !zerofg_screen_unused)
 	{
 		const bool use_full_rgb_range_output = g_cfg.video.full_rgb_range_output.get();
 
@@ -2016,36 +2881,49 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 
 	if (g_cfg.video.debug_overlay || has_overlay)
 	{
-		if (target_layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+		// The unused screen gets no overlays: they go on ZeroFG's layer, which steps them then.
+		if (!zerofg_screen_unused)
 		{
-			// Change the image layout whilst setting up a dependency on waiting for the blit op to finish before we start writing
-			VkImageMemoryBarrier barrier = {};
-			barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-			barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-			barrier.oldLayout = target_layout;
-			barrier.image = target_image;
-			barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-			barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
-			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			barrier.subresourceRange = subresource_range;
-			vkCmdPipelineBarrier(*m_current_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_DEPENDENCY_BY_REGION_BIT, 0, nullptr, 0, nullptr, 1, &barrier);
+			if (target_layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+			{
+				// Change the image layout whilst setting up a dependency on waiting for the blit op to finish before we start writing
+				VkImageMemoryBarrier barrier = {};
+				barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+				barrier.oldLayout = target_layout;
+				barrier.image = target_image;
+				barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+				barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				barrier.subresourceRange = subresource_range;
+				vkCmdPipelineBarrier(*m_current_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_DEPENDENCY_BY_REGION_BIT, 0, nullptr, 0, nullptr, 1, &barrier);
 
-			target_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+				target_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			}
+
+			if (!direct_fbo)
+			{
+				const auto key = vk::get_renderpass_key(m_swapchain->get_surface_format());
+				single_target_pass = vk::get_renderpass(*m_device, key);
+				ensure(single_target_pass != VK_NULL_HANDLE);
+
+				direct_fbo = vk::get_framebuffer(*m_device, m_swapchain_dims.width, m_swapchain_dims.height, VK_FALSE, single_target_pass, m_swapchain->get_surface_format(), target_image);
+			}
+
+			direct_fbo->add_ref();
+
+			if (cardboard_on)
+			{
+				render_overlays_cardboard(direct_fbo);
+			}
+			else
+			{
+				render_overlays(direct_fbo, areau(overlay_area));
+			}
+
+			direct_fbo->release();
 		}
-
-		if (!direct_fbo)
-		{
-			const auto key = vk::get_renderpass_key(m_swapchain->get_surface_format());
-			single_target_pass = vk::get_renderpass(*m_device, key);
-			ensure(single_target_pass != VK_NULL_HANDLE);
-
-			direct_fbo = vk::get_framebuffer(*m_device, m_swapchain_dims.width, m_swapchain_dims.height, VK_FALSE, single_target_pass, m_swapchain->get_surface_format(), target_image);
-		}
-
-		direct_fbo->add_ref();
-
-		render_overlays(direct_fbo, areau(aspect_ratio));
 
 		if (g_cfg.video.debug_overlay && res())
 		{
@@ -2099,8 +2977,6 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 				program_cache_ellided, program_cache_lookups, program_cache_ellision_rate)
 			);
 		}
-
-		direct_fbo->release();
 	}
 
 	// Hand the finished frame to frame generation.
@@ -2131,7 +3007,141 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	// less by the ratio of the two (720p on a 1080p screen: 2.25x fewer pixels to generate). Every
 	// other output mode renders through passes a generated frame would need a run of its own of,
 	// so those keep capturing the finished screen.
-	const bool framegen_plain_output = image_to_flip && !avconfig.stereo_enabled &&
+	// ZeroFG takes the game's own image on the same plain path (zerofg_game_frame), with RPCS3's
+	// overlays (performance overlay, dialogs, trophies) on a layer of their own its Post lays over
+	// every output, Real and generated, sharp and never interpolated. On the other paths it takes this
+	// image, the finished screen with the overlays on it. Either way the Post puts the frame back where
+	// this present drew it.
+	//
+	// NOT only once it owns the window. ZeroFG counts the game's frames (NoteSourceFrame) and qualifies
+	// their cadence while this renderer still presents on a real swapchain; only then does it accept
+	// frames, take the window and have this renderer go offscreen. Gating this on is_offscreen() waited
+	// for a handoff that needs these very calls, and ZeroFG never armed.
+	{
+		VKZeroFG::NoteSourceFrame();
+
+		if (VKZeroFG::WantsFrames() && zerofg_game_frame)
+		{
+			VKZeroFG::GameFrame zerofg_frame;
+
+			if (has_overlay)
+			{
+				// The overlays over black (P, top half) and over white (W, bottom half): P is their colour
+				// weighted by their coverage and W - P what they leave of the picture under them, all the
+				// Post needs (P + frame * (W - P)) through ZeroFG's 10-bit handoff, whose alpha has two
+				// bits. Stepped here only when the screen above did not draw them.
+				const u32 layer_w = m_swapchain_dims.width;
+				const u32 layer_h = m_swapchain_dims.height;
+				constexpr VkFormat layer_format = VK_FORMAT_R8G8B8A8_UNORM;
+
+				if (m_zerofg_overlay_layer && (m_zerofg_overlay_layer->width() != layer_w || m_zerofg_overlay_layer->height() != layer_h * 2))
+				{
+					vk::remove_framebuffers_with_image(m_zerofg_overlay_layer.get());
+					vk::get_resource_manager()->dispose(m_zerofg_overlay_layer);
+				}
+
+				if (!m_zerofg_overlay_layer)
+				{
+					m_zerofg_overlay_layer = std::make_unique<vk::image>(*m_device, m_device->get_memory_mapping().device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+						VK_IMAGE_TYPE_2D, layer_format, layer_w, layer_h * 2, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+						VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+						0, VMM_ALLOCATION_POOL_SYSTEM);
+				}
+
+				vk::image* const layer = m_zerofg_overlay_layer.get();
+
+				// All of it black, then the bottom half white inside the render pass the overlays draw in.
+				layer->change_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+				const VkClearColorValue black {};
+				const VkImageSubresourceRange whole = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+				vkCmdClearColorImage(*m_current_command_buffer, layer->value, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &whole);
+				layer->change_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+				const VkRenderPass layer_pass = vk::get_renderpass(*m_device, vk::get_renderpass_key(layer_format));
+				ensure(layer_pass != VK_NULL_HANDLE);
+				vk::framebuffer_holder* layer_fbo = vk::get_framebuffer(*m_device, layer_w, layer_h * 2, VK_FALSE, layer_pass, { layer });
+				layer_fbo->add_ref();
+
+				vk::get_overlay_pass<vk::attachment_clear_pass>()->run(*m_current_command_buffer, layer_fbo,
+					VkRect2D{ { 0, s32(layer_h) }, { layer_w, layer_h } }, 0xF0, color4f(1.f, 1.f, 1.f, 1.f), layer_pass);
+
+				{
+					auto ui_renderer = vk::get_overlay_pass<vk::ui_overlay_renderer>();
+					std::lock_guard lock(*overlay_manager);
+
+					const areau game_area = areau(overlay_area);
+					for (const auto& view : overlay_manager->get_views())
+					{
+						for (u32 plane = 0; plane < 2; ++plane)
+						{
+							const u32 top = plane * layer_h;
+							const areau area = view->use_window_space ? areau{ 0, top, layer_w, top + layer_h }
+								: areau{ game_area.x1, game_area.y1 + top, game_area.x2, game_area.y2 + top };
+							ui_renderer->run(*m_current_command_buffer, area, layer_fbo, layer_pass, m_texture_upload_buffer_ring_info,
+								*view.get(), plane == 1 && zerofg_screen_unused);
+						}
+					}
+				}
+
+				layer_fbo->release();
+				layer->change_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+				zerofg_frame.overlay = layer->value;
+				zerofg_frame.overlay_width = layer_w;
+				zerofg_frame.overlay_height = layer_h;
+			}
+
+			// The game's picture, the part the blit above takes, and where it draws it.
+			image_to_flip->push_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+			zerofg_frame.image = image_to_flip->value;
+			zerofg_frame.src[2] = static_cast<s32>(buffer_width);
+			zerofg_frame.src[3] = static_cast<s32>(buffer_height);
+			zerofg_frame.draw[0] = static_cast<float>(aspect_ratio.x1);
+			zerofg_frame.draw[1] = static_cast<float>(aspect_ratio.y1);
+			zerofg_frame.draw[2] = static_cast<float>(aspect_ratio.x2);
+			zerofg_frame.draw[3] = static_cast<float>(aspect_ratio.y2);
+			zerofg_frame.linear = zerofg_calibrated || zerofg_scaling != output_scaling_mode::nearest;
+			zerofg_frame.upscaler = zerofg_upscaler;
+			// As sgsr_pass.cpp: Qualcomm's edge_sharpness is 0..2, one percent of the slider worth 0.01.
+			zerofg_frame.upscaler_sharpness = g_cfg.video.sgsr_sharpening_intensity * 0.01f;
+			zerofg_frame.game_width = zerofg_game_w;
+			zerofg_frame.game_height = zerofg_game_h;
+			zerofg_frame.resolution_scale = zerofg_game_scale;
+			zerofg_frame.output_path = zerofg_output_path;
+			zerofg_frame.output_width = m_swapchain_dims.width;
+			zerofg_frame.output_height = m_swapchain_dims.height;
+			VKZeroFG::CaptureGameFrame(*m_current_command_buffer, zerofg_frame);
+			image_to_flip->pop_layout(*m_current_command_buffer);
+			m_zerofg_captured = true;
+		}
+		// A real swapchain's image can be read only if it was made with TRANSFER_SRC (swapchain.cpp).
+		else if (VKZeroFG::WantsFrames() && (m_swapchain->is_offscreen() || vk::g_swapchain_transfer_src))
+		{
+			vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, subresource_range);
+			target_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+			const s32 screen_w = static_cast<s32>(m_swapchain_dims.width);
+			const s32 screen_h = static_cast<s32>(m_swapchain_dims.height);
+
+			VKZeroFG::GameFrame zerofg_frame;
+			zerofg_frame.image = target_image;
+			zerofg_frame.src[2] = screen_w;
+			zerofg_frame.src[3] = screen_h;
+			zerofg_frame.draw[2] = static_cast<float>(screen_w);
+			zerofg_frame.draw[3] = static_cast<float>(screen_h);
+			zerofg_frame.linear = true;
+			zerofg_frame.game_width = zerofg_game_w;
+			zerofg_frame.game_height = zerofg_game_h;
+			zerofg_frame.resolution_scale = zerofg_game_scale;
+			zerofg_frame.output_path = zerofg_output_path;
+			zerofg_frame.output_width = m_swapchain_dims.width;
+			zerofg_frame.output_height = m_swapchain_dims.height;
+			VKZeroFG::CaptureGameFrame(*m_current_command_buffer, zerofg_frame);
+			m_zerofg_captured = true;
+		}
+	}
+
+	const bool framegen_plain_output = image_to_flip && !pre_rotation && !avconfig.stereo_enabled && !cardboard_on &&
 		g_cfg.video.full_rgb_range_output.get() && rsx::fcmp(avconfig.gamma, 1.f) &&
 		(m_output_scaling == output_scaling_mode::bilinear || m_output_scaling == output_scaling_mode::nearest);
 
@@ -2141,10 +3151,11 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 			buffer_width, buffer_height, m_swapchain_dims.width, m_swapchain_dims.height))
 		{
 			m_framegen_present_area = aspect_ratio;
+			m_framegen_overlay_area = overlay_area;
 			m_framegen_filter = (m_output_scaling == output_scaling_mode::nearest) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
 		}
 	}
-	else if (image_to_flip)
+	else if (image_to_flip && !pre_rotation)
 	{
 		vk::frame_gen::capture_presented_frame(*m_current_command_buffer, *m_device,
 			// present_layout, NOT target_layout.
@@ -2214,6 +3225,54 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 		dump_cb = m_current_command_buffer;
 	}
 
+	if (pre_rotation)
+	{
+		// The turn: the assembled frame into the swapchain image, turned to the panel.
+		vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, subresource_range);
+		m_prerotation_frame->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+		// Acquired images are undefined, and the turn writes every pixel of this one.
+		vk::change_image_layout(*m_current_command_buffer, swapchain_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, subresource_range);
+
+		const auto turn_key = vk::get_renderpass_key(m_swapchain->get_surface_format());
+		const VkRenderPass turn_pass = vk::get_renderpass(*m_device, turn_key);
+		ensure(turn_pass != VK_NULL_HANDLE);
+
+		auto* turn_fbo = vk::get_framebuffer(*m_device, m_swapchain->get_image_width(), m_swapchain->get_image_height(), VK_FALSE,
+			turn_pass, m_swapchain->get_surface_format(), swapchain_image);
+		turn_fbo->add_ref();
+
+		switch (pre_rotation)
+		{
+		case 1:
+			vk::get_overlay_pass<vk::present_rotation_pass_90>()->run(*m_current_command_buffer, turn_fbo, m_prerotation_frame.get(), turn_pass);
+			break;
+		case 2:
+			vk::get_overlay_pass<vk::present_rotation_pass_180>()->run(*m_current_command_buffer, turn_fbo, m_prerotation_frame.get(), turn_pass);
+			break;
+		default:
+			vk::get_overlay_pass<vk::present_rotation_pass_270>()->run(*m_current_command_buffer, turn_fbo, m_prerotation_frame.get(), turn_pass);
+			break;
+		}
+
+		turn_fbo->release();
+
+		target_image = swapchain_image;
+		target_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+		// Frame generation captures the TURNED image: it interpolates turned frames, and
+		// present_generated_frame copies them straight into the swapchain, which then needs no
+		// turning of its own. Its plain path draws into the swapchain unturned, so it is off while
+		// the swapchain is turned (framegen_plain_output). present_layout for the reason given at
+		// the unturned capture above.
+		if (image_to_flip)
+		{
+			vk::frame_gen::capture_presented_frame(*m_current_command_buffer, *m_device,
+				swapchain_image, present_layout, m_swapchain->get_image_width(), m_swapchain->get_image_height(),
+				buffer_width, buffer_height);
+		}
+	}
+
 	if (target_layout != present_layout)
 	{
 		vk::change_image_layout(*m_current_command_buffer, target_image, target_layout, present_layout, subresource_range);
@@ -2268,6 +3327,10 @@ void VKGSRender::post_present()
 			if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_flush_sites[20]++; flush_command_queue(true);
 		}
 	}
+#ifdef __APPLE__
+	// Write the driver pipeline cache back during play, at most once a minute
+	m_device->save_pipeline_cache(std::chrono::seconds(60));
+#endif
 }
 
 namespace vk
@@ -2846,3 +3909,154 @@ void VKGSRender::remote_capture_release(bool device_idle)
 	discard(m_remote_capture_uv);
 	discard(m_remote_capture_rgba);
 }
+
+#ifdef __APPLE__
+// A free slot whose buffer holds size bytes, or null when every slot still waits for the GPU or the recorder.
+VKGSRender::recording_readback_slot* VKGSRender::recording_readback_acquire(usz size)
+{
+	recording_readback_slot* slot = nullptr;
+	for (auto& candidate : m_recording_readback)
+	{
+		if (!candidate.seq)
+		{
+			slot = &candidate;
+			break;
+		}
+	}
+
+	if (!slot)
+	{
+		return nullptr;
+	}
+
+	if (!slot->buffer || slot->buffer->size() < size)
+	{
+		if (slot->buffer)
+		{
+			slot->buffer->unmap();
+			vk::get_resource_manager()->dispose(slot->buffer);
+		}
+
+		slot->buffer = std::make_unique<vk::buffer>(*m_device, utils::align(size, 0x100000), m_device->get_memory_mapping().host_visible_coherent,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
+		slot->data = static_cast<const u8*>(slot->buffer->map(0, slot->buffer->size()));
+	}
+
+	if (!m_recording_readback_marker)
+	{
+		m_recording_readback_marker = std::make_unique<vk::buffer>(*m_device, 0x100, m_device->get_memory_mapping().host_visible_coherent,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
+		auto markers = static_cast<u32*>(m_recording_readback_marker->map(0, sizeof(u32) * m_recording_readback.size()));
+		std::memset(markers, 0, sizeof(u32) * m_recording_readback.size());
+		m_recording_readback_markers = markers;
+	}
+
+	return slot;
+}
+
+// Called once the frame's copy into the slot is recorded: the marker write after it tells the drain the frame is in.
+void VKGSRender::recording_readback_queue(recording_readback_slot& slot, u32 width, u32 height, bool bgra)
+{
+	auto& cmd = *m_current_command_buffer;
+	const usz index = &slot - m_recording_readback.data();
+	const usz size = usz{width} * height * 4;
+
+	vk::insert_buffer_memory_barrier(cmd, slot.buffer->value, 0, size,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+		VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+
+	if (!++m_recording_readback_seq)
+	{
+		// 0 marks a free slot.
+		++m_recording_readback_seq;
+	}
+
+	vkCmdFillBuffer(cmd, m_recording_readback_marker->value, index * sizeof(u32), sizeof(u32), m_recording_readback_seq);
+	vk::insert_buffer_memory_barrier(cmd, m_recording_readback_marker->value, index * sizeof(u32), sizeof(u32),
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+
+	slot.seq = m_recording_readback_seq;
+	slot.width = width;
+	slot.height = height;
+	slot.bgra = bgra;
+	slot.captured_us = get_system_time();
+}
+
+// RSX thread, every flip. Hands the recorder each finished frame, oldest first, timed from its capture, and frees the
+// slots once recording has stopped.
+void VKGSRender::recording_readback_drain()
+{
+	if (!m_recording_readback_markers)
+	{
+		return;
+	}
+
+	while (true)
+	{
+		recording_readback_slot* oldest = nullptr;
+		for (auto& slot : m_recording_readback)
+		{
+			if (slot.seq && (!oldest || static_cast<s32>(slot.seq - oldest->seq) < 0))
+			{
+				oldest = &slot;
+			}
+		}
+
+		if (!oldest)
+		{
+			break;
+		}
+
+		const usz index = oldest - m_recording_readback.data();
+		if (atomic_storage<u32>::load(m_recording_readback_markers[index]) != oldest->seq)
+		{
+			// The queue completes in order, so nothing newer is in either.
+			return;
+		}
+
+		std::atomic_thread_fence(std::memory_order_acquire);
+
+		const usz size = usz{oldest->width} * oldest->height * 4;
+		std::vector<u8> frame(oldest->data, oldest->data + size);
+		oldest->seq = 0;
+		g_fxo->get<utils::video_provider>().present_frame(std::move(frame), oldest->width * 4, oldest->width, oldest->height, oldest->bgra, oldest->captured_us);
+	}
+
+	if (g_recording_mode == recording_mode::stopped)
+	{
+		recording_readback_release(false);
+	}
+}
+
+// device_idle: nothing is in flight, so the buffers go now rather than through the resource manager.
+void VKGSRender::recording_readback_release(bool device_idle)
+{
+	const auto discard = [device_idle](std::unique_ptr<vk::buffer>& buffer)
+	{
+		if (!buffer)
+		{
+			return;
+		}
+
+		buffer->unmap();
+
+		if (device_idle)
+		{
+			buffer.reset();
+		}
+		else
+		{
+			vk::get_resource_manager()->dispose(buffer);
+		}
+	};
+
+	for (auto& slot : m_recording_readback)
+	{
+		discard(slot.buffer);
+		slot = {};
+	}
+
+	discard(m_recording_readback_marker);
+	m_recording_readback_markers = nullptr;
+}
+#endif

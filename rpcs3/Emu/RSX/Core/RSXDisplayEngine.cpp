@@ -25,6 +25,9 @@ extern atomic_t<u32> g_lv2_preempts_taken;
 
 LOG_CHANNEL(perf_log, "PERF");
 
+// The Last of Us: restart a job list the game waits on when nothing else will (SPUThread.cpp)
+void spu_nd_job_manager_resume();
+
 namespace rsx
 {
 	void display_engine::init(thread* pump, display_output* output)
@@ -341,7 +344,9 @@ namespace rsx
 			renderer->post_present();
 		}
 
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(__APPLE__)
+		// Not on Apple, which sets the adapter to "Default" as Android does, so this would ask for a new renderer every flip
+
 		// Check for display config change
 		if (m_pump->renderer_info() != renderer->configured_logical_id())
 		{
@@ -447,6 +452,9 @@ namespace rsx
 				// Sampled here because this thread wakes ~60Hz regardless of what the guest
 				// or the RSX are doing, so it lands mid-stall instead of at the flip.
 				rsx::prof::stall_watchdog();
+
+				// The Last of Us job-list restart, at most ten checks a second
+				::spu_nd_job_manager_resume();
 
 				// Calculate the time at which we need to send a new VBLANK signal
 				const u64 post_event_time = start_time + (local_vblank_count + 1) * vblank_period / vblank_rate;

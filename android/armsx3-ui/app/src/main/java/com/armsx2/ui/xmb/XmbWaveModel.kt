@@ -30,7 +30,7 @@ import kotlin.math.tanh
  * there. Two gains (the lattice's lengthwise stretch and the strength of its twist across the
  * band) and the camera were measured from an RSX capture of the console's XMB.
  */
-class XmbWaveModel(initialState: FloatArray?) {
+class XmbWaveModel(initialState: FloatArray?, val line: Line = XmbWaveFirmware.line) {
 
     /** LINE1.mnu, with the firmware's own defaults. */
     class Line(
@@ -52,13 +52,22 @@ class XmbWaveModel(initialState: FloatArray?) {
         val param1: Float = -1.33509f,
     )
 
-    val line: Line = XmbWaveFirmware.line
+    /**
+     * Set by the music player's Waves visualizer: how hard the song pushes the wave now, 0 at rest
+     * (the XMB itself) and about 1 at its loudest. It moves the lattice, quicker and higher, so the
+     * wave billows with the music and settles as soon as it goes quiet. The springs are left as the
+     * console keeps them: shaken harder they heat up, and a hot chain draws in toward its roots,
+     * taking the wave off the left of the screen for a minute after every loud part.
+     */
+    @Volatile var drive = 0f
 
     // ---- the spring grid (rows are lines, column 18 their roots) ----
     private val pos = FloatArray(N * 3)
     private val vel = FloatArray(N * 3)
     private val prev = FloatArray(N * 3)
     private var clock = 0f // the noise clock; the lattice's time is ten times it
+    private var latticeTime = 0f // ten times the clock at rest, quicker while the song pushes
+    private var billow = 0f // the song's push, eased in and out
     private var smooth = 0f // the roots' ring follows this, eased toward the clock
     private var counter = 0 // the noise sequence
     private var acc = 0f // fraction of a 60 Hz step not taken yet
@@ -80,6 +89,7 @@ class XmbWaveModel(initialState: FloatArray?) {
         }
         System.arraycopy(pos, 0, prev, 0, pos.size)
         counter = (System.nanoTime() and 0xffffff).toInt()
+        latticeTime = clock * 10f
     }
 
     /** One 60 Hz step of the springs (custom_render_plugin 0x4bed0, then 0x4bce0 for the roots). */
@@ -133,9 +143,9 @@ class XmbWaveModel(initialState: FloatArray?) {
     // ---- the lattice (ffd_shader1 at its 8x4x4 texels, edged out to 11x7x7) ----
     private val lattice = FloatArray(LZ * LY * LX * 2)
 
-    private fun fillLattice(t: Float) {
+    private fun fillLattice(t: Float, push: Float) {
         val c = (sin(0.1f * t) + 0.2f) / 1.2f
-        val amp = (sin(2f * t) + 3f) * exp(-1e-4f * t)
+        val amp = (sin(2f * t) + 3f) * exp(-1e-4f * t) * (1f + push * 0.6f)
         val bob = sin(0.25f * t)
         for (kk in 0 until LZ) for (jj in 0 until LY) for (ii in 0 until LX) {
             val u = (ii - 1).coerceIn(0, 7) / 8f
@@ -182,9 +192,18 @@ class XmbWaveModel(initialState: FloatArray?) {
         var steps = 0
         while (acc > 1f && steps < 8) { step(); acc -= 1f; steps++ }
         if (acc > 1f) acc = 1f
-        fillLattice(clock * 10f)
-        val sy = SY
-        val sx = SY / aspect
+        // The lattice keeps no state, so the song can push it and let it go at once. It moves on with
+        // time itself rather than a 60 Hz step at a time, so it glides at any refresh rate (stepped,
+        // a 120 Hz screen saw it move every other frame), and the push is eased over a third of a
+        // second, so the wave swells with the song instead of jumping on each beat.
+        val dt = dtSec.coerceIn(0f, 0.25f)
+        billow += (drive - billow) * min(1f, dt * 3f)
+        latticeTime += dt * 60f * line.timestep * 1e-3f * (1f + billow * 1.5f)
+        if (latticeTime > 100f) latticeTime = 0f
+        fillLattice(latticeTime, billow)
+        // Held upright, as much across as on 16:9 and more up and down, as the visualizers do.
+        val sx = SY / maxOf(aspect, 16f / 9f)
+        val sy = sx * aspect
         for (i in 0 until N) {
             // The grid as the frame shows it, between two steps, then narrowed and widened along its
             // length (0x4f81c: cos, a fifth of a smoothstep, about PARAM1).
@@ -273,19 +292,73 @@ object XmbWaveFirmware {
     val line: XmbWaveModel.Line get() = load().first
     val strands: FloatArray get() = load().second
 
+    /**
+     * The colours the console's particles take as they spin (particles/proc_iridescent.tga, a swirl of
+     * gold, white, pink, purple and blue), as 128x128 RGBA; null without the firmware.
+     */
+    @Volatile var iridescent: ByteArray? = null
+        private set
+
     /** The line colour across the screen (BACKGROUND.mnu colours 3 and 4). */
     @Volatile var colour3 = floatArrayOf(0.847347f, 0.846155f, 0.846448f)
     @Volatile var colour4 = floatArrayOf(0.92487f, 0.922603f, 0.922933f)
 
+    /**
+     * One of lines.qrc's moods (override/<name>): the console's own changes to the wave for a scene,
+     * over the base settings. "music_1" is the music player's visualizer.
+     */
+    class Mood(
+        val line: XmbWaveModel.Line,
+        /** BACKGROUND.mnu: 1 at the bottom of the screen to 2 at the top, 3 at the left to 4 at the right. */
+        val colours: Array<FloatArray>,
+        /** BACKGROUND.mnu COLOUR SHADER: which lib/moyou/back_coloursN draws the sky. */
+        val colourShader: Int,
+        val hdr: Hdr,
+    )
+
+    /** HDR.mnu: the exposure and the glare around what is bright. */
+    class Hdr(
+        val exposure: Float = 1.05f,
+        val white: Float = 0.899181f,
+        val glareLevel: Float = 1.10245f,
+        val glareThreshold: Float = 0.738857f,
+        val radius: FloatArray = floatArrayOf(1.23888f, 1.43176f, 1.55787f),
+        val glareSumPow: Float = 0.557478f,
+    )
+
+    private val moods = HashMap<String, Mood?>()
+
+    /** [name]'s mood, read once; null without the firmware. */
     @Synchronized
-    private fun load(): Pair<XmbWaveModel.Line, FloatArray> {
-        loaded?.let { return it }
-        val files = XmbFirmware.devFlash()?.let { XmbQrc.open(File(it, "vsh/resource/qgl/lines.qrc")) }
-        val mnu = files?.get("LINE1.mnu")?.let(::parseMnu).orEmpty()
-        val bg = files?.get("BACKGROUND.mnu")?.let(::parseMnu).orEmpty()
+    fun mood(name: String): Mood? {
+        if (moods.containsKey(name)) return moods[name]
+        val files = XmbFirmware.devFlash()?.let { XmbQrc.open(File(it, "vsh/resource/qgl/lines.qrc")) } ?: return null
+        fun mnu(file: String) = (files[file]?.let(::parseMnu).orEmpty()) + (files["override/$name/$file"]?.let(::parseMnu).orEmpty())
+        val bg = mnu("BACKGROUND.mnu")
+        val hdr = mnu("HDR.mnu")
+        val dh = Hdr()
+        fun h(key: String, d: Float) = hdr[key] ?: d
+        val mood = Mood(
+            line = lineFrom(mnu("LINE1.mnu")),
+            colours = Array(4) { n -> floatArrayOf(bg["${n + 1} RED"] ?: 1f, bg["${n + 1} GREEN"] ?: 1f, bg["${n + 1} BLUE"] ?: 1f) },
+            colourShader = (bg["COLOUR SHADER"] ?: 0f).toInt(),
+            hdr = Hdr(
+                exposure = h("EXPOSURE", dh.exposure),
+                white = h("WHITE LEVEL", dh.white),
+                glareLevel = h("GLARE LEVEL", dh.glareLevel),
+                glareThreshold = h("GLARE THRESH", dh.glareThreshold),
+                radius = floatArrayOf(h("GAUSSIAN RAD R", dh.radius[0]), h("GAUSSIAN RAD G", dh.radius[1]), h("GAUSSIAN RAD B", dh.radius[2])),
+                glareSumPow = h("GLARE SUM POW", dh.glareSumPow),
+            ),
+        )
+        moods[name] = mood
+        return mood
+    }
+
+    private fun lineFrom(mnu: Map<String, Float>): XmbWaveModel.Line {
         fun f(key: String, d: Float) = mnu[key] ?: d
         val d = XmbWaveModel.Line()
-        val line = XmbWaveModel.Line(
+        return XmbWaveModel.Line(
             damping = f("DAMPING", d.damping),
             length = f("LENGTH", d.length),
             tension = f("TENSION", d.tension),
@@ -303,6 +376,14 @@ object XmbWaveFirmware {
             offset = floatArrayOf(f("FFD OFFSET X", d.offset[0]), f("FFD OFFSET Y", d.offset[1]), f("FFD OFFSET Z", d.offset[2])),
             param1 = f("FFD PARAM 1", d.param1),
         )
+    }
+
+    @Synchronized
+    private fun load(): Pair<XmbWaveModel.Line, FloatArray> {
+        loaded?.let { return it }
+        val files = XmbFirmware.devFlash()?.let { XmbQrc.open(File(it, "vsh/resource/qgl/lines.qrc")) }
+        val bg = files?.get("BACKGROUND.mnu")?.let(::parseMnu).orEmpty()
+        val line = lineFrom(files?.get("LINE1.mnu")?.let(::parseMnu).orEmpty())
         if (bg.isNotEmpty()) {
             colour3 = floatArrayOf(bg["3 RED"] ?: colour3[0], bg["3 GREEN"] ?: colour3[1], bg["3 BLUE"] ?: colour3[2])
             colour4 = floatArrayOf(bg["4 RED"] ?: colour4[0], bg["4 GREEN"] ?: colour4[1], bg["4 BLUE"] ?: colour4[2])
@@ -316,6 +397,26 @@ object XmbWaveFirmware {
                 FloatArray(512) { i -> (tga[18 + idLen + min(i, w - 1) * bpp + 2].toInt() and 0xff) / 255f }
             }.getOrNull()
         } ?: XmbWaveModel.fallbackStrands()
+        files?.get("particles/proc_iridescent.tga")?.let { tga ->
+            runCatching {
+                val idLen = tga[0].toInt() and 0xff
+                val w = (tga[12].toInt() and 0xff) or ((tga[13].toInt() and 0xff) shl 8)
+                val h = (tga[14].toInt() and 0xff) or ((tga[15].toInt() and 0xff) shl 8)
+                val bpp = (tga[16].toInt() and 0xff) / 8
+                if (w == 128 && h == 128 && bpp >= 3 && tga.size >= 18 + idLen + w * h * bpp) {
+                    iridescent = ByteArray(w * h * 4) { i ->
+                        val texel = 18 + idLen + (i / 4) * bpp
+                        // BGR(A) in the file.
+                        when (i % 4) {
+                            0 -> tga[texel + 2]
+                            1 -> tga[texel + 1]
+                            2 -> tga[texel]
+                            else -> 0xff.toByte()
+                        }
+                    }
+                }
+            }
+        }
         val result = line to strands
         // Only kept once the firmware was there: until the data folder is known, ask again.
         if (files != null) loaded = result

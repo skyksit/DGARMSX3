@@ -36,6 +36,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -80,6 +81,7 @@ import com.armsx2.ui.Colors
 import com.armsx2.ui.InGameOverlay
 import com.armsx2.ui.WindowImpl
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.armsx3.NativeApp
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.unit.Density
@@ -1705,6 +1707,8 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
     val extraHeld = remember(cfg.id) { mutableStateOf(false) }
     val opacity = TouchControls.opacity.floatValue
     val density = LocalDensity.current
+    // Holds a tap's stick click down for STICK_TAP_HOLD_MS after the finger has already lifted.
+    val clickScope = rememberCoroutineScope()
 
     // See MainActivityRuntime.dispatchGenericMotionEvent for the L / R axis mappings —
     // posCode / negCode per axis.
@@ -1721,6 +1725,9 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
             // Visual thumb caps inside the ring; force is normalized against the
             // same cap. Hoisted so the floating-origin clamp can reuse it.
             val capPx = radiusPx * 0.66f
+            // How far a tap may wander from where it landed and still be a tap (TouchControls
+            // .stickTapClick): 15% of the stick's reach, and never under the usual touch slop.
+            val tapSlopPx = maxOf(with(density) { 8.dp.toPx() }, capPx * 0.15f)
             awaitPointerEventScope {
                 // Lock the gesture onto the pointer that started it. Tracking
                 // ev.changes.firstOrNull() instead would let a SECOND finger
@@ -1728,6 +1735,11 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
                 // or release mid-gesture (worse with the floating origin, which
                 // would then re-capture at the surviving finger's position).
                 var activeId: androidx.compose.ui.input.pointer.PointerId? = null
+                // When and where the gesture began, and the furthest it has been from that spot: a
+                // short one that never left it is a tap (TouchControls.stickTapClick).
+                var downAtMs = 0L
+                var downAt = Offset.Zero
+                var maxDrift = 0f
                 // End the gesture: recentre, and let go of the stick and the extra button.
                 fun letGo() {
                     thumb.value = Offset.Zero
@@ -1755,11 +1767,21 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
                             ev.changes.firstOrNull { it.id == activeId }
                         // Release: our tracked pointer lifted or is gone.
                         if (tracked == null || !tracked.pressed) {
-                            if (activeId != null) letGo()
+                            if (activeId != null) {
+                                val tapped = TouchControls.stickTapClick.value && maxDrift <= tapSlopPx &&
+                                    android.os.SystemClock.uptimeMillis() - downAtMs <= STICK_TAP_MS
+                                letGo()
+                                if (tapped) clickStick(clickScope, cfg.id == TouchButtonId.L_STICK)
+                            }
                             continue
                         }
                         // Start of gesture: lock onto this pointer's id.
-                        if (activeId == null) activeId = tracked.id
+                        if (activeId == null) {
+                            activeId = tracked.id
+                            downAtMs = android.os.SystemClock.uptimeMillis()
+                            downAt = tracked.position
+                            maxDrift = 0f
+                        }
                         val cxLocal = size.width / 2f
                         val cyLocal = size.height / 2f
                         // Floating stick: the FIRST touch-down point of a gesture becomes
@@ -1784,13 +1806,19 @@ private fun StickWidget(cfg: TouchButtonCfg, edit: Boolean) {
                         val o = origin.value!!
                         val dx = tracked.position.x - o.x
                         val dy = tracked.position.y - o.y
+                        // Full tilt at the chosen travel (TouchControls.stickTravelPercent of the
+                        // cap); the thumb art is scaled to that, so it meets the ring's edge exactly
+                        // at full tilt whatever the travel.
+                        val travelPx = capPx * TouchControls.stickTravelPercent.intValue / 100f
                         val r = hypot(dx, dy)
-                        val scale = if (r > capPx) capPx / r else 1f
-                        val capDx = dx * scale
-                        val capDy = dy * scale
-                        thumb.value = Offset(capDx, capDy)
-                        var nx = (capDx / capPx).coerceIn(-1f, 1f)
-                        var ny = (capDy / capPx).coerceIn(-1f, 1f)
+                        // From where the finger landed, not from the stick's centre: on a fixed stick
+                        // the two differ by wherever the thumb happened to land, and measuring from
+                        // the centre made any tap away from dead centre a nudge instead of a click.
+                        (tracked.position - downAt).getDistance().let { if (it > maxDrift) maxDrift = it }
+                        val scale = if (r > travelPx) travelPx / r else 1f
+                        var nx = (dx * scale / travelPx).coerceIn(-1f, 1f)
+                        var ny = (dy * scale / travelPx).coerceIn(-1f, 1f)
+                        thumb.value = Offset(nx * capPx, ny * capPx)
                         // Honor the per-stick axis correction (swap first, then inverts)
                         // exactly like the physical-pad path (MainActivityRuntime.dispatchStick) — the
                         // tester's "Right Stick Invert Y works on a gamepad but the touch
@@ -1983,6 +2011,22 @@ private fun extraButtonCircle(): Pair<Offset, Float>? {
 
 private data class StickCodes(val xPos: Int, val xNeg: Int, val yPos: Int, val yNeg: Int)
 
+/** Longest press on a stick that can still be a tap (TouchControls.stickTapClick). */
+private const val STICK_TAP_MS = 250L
+
+/** How long a tap holds the stick click: several of a game's pad polls at 30 or 60 Hz. */
+private const val STICK_TAP_HOLD_MS = 90L
+
+/** Click the stick a tap landed on, L3 or R3, and let go of it again [STICK_TAP_HOLD_MS] later. */
+private fun clickStick(scope: kotlinx.coroutines.CoroutineScope, left: Boolean) {
+    val code = if (left) android.view.KeyEvent.KEYCODE_BUTTON_THUMBL else android.view.KeyEvent.KEYCODE_BUTTON_THUMBR
+    scope.launch {
+        sendDigital(code, true)
+        delay(STICK_TAP_HOLD_MS)
+        sendDigital(code, false)
+    }
+}
+
 private data class StickEmit(
     val xPos: Int = 0,
     val xNeg: Int = 0,
@@ -1992,23 +2036,23 @@ private data class StickEmit(
     fun any() = xPos != 0 || xNeg != 0 || yPos != 0 || yNeg != 0
 }
 
-/** Apply the user-configurable PER-STICK analog deadzone and re-normalize past it
- *  so the on-screen stick responds from low values without a jump — matching the
- *  physical-stick path (MainActivityRuntime.shapeStickMag). */
-private fun shapeTouchAxis(m: Float, left: Boolean): Float {
-    val dz = ControllerMappings.stickDeadzone(left)
-    if (m <= dz) return 0f
-    return (if (dz < 1f) (m - dz) / (1f - dz) else 0f).coerceIn(0f, 1f)
-}
-
+/** The finger's offset ([nx], [ny], each in [-1, 1], capped to the stick's circle) to the four
+ *  half-axes to send. Shaped exactly like a physical stick (ControllerMappings.shapeStickVector):
+ *  deadzone, outer deadzone, curve, sensitivity, anti-deadzone and Full Diagonal Range all apply.
+ *  This used to apply only the deadzone, per axis, so a full diagonal stopped at about 70% on each
+ *  axis and no Stick Feel setting could change it (issue #235). */
 private fun computeStickEmit(nx: Float, ny: Float, left: Boolean): StickEmit {
-    val scaleX = (shapeTouchAxis(abs(nx), left) * 32767f).toInt()
-    val scaleY = (shapeTouchAxis(abs(ny), left) * 32767f).toInt()
+    val shaped = FloatArray(2)
+    ControllerMappings.shapeStickVector(nx, ny, left, shaped)
+    val ox = shaped[0]
+    val oy = shaped[1]
+    val scaleX = (abs(ox) * 32767f).toInt()
+    val scaleY = (abs(oy) * 32767f).toInt()
     return StickEmit(
-        xPos = if (nx > 0) scaleX else 0,
-        xNeg = if (nx < 0) scaleX else 0,
-        yPos = if (ny > 0) scaleY else 0,
-        yNeg = if (ny < 0) scaleY else 0,
+        xPos = if (ox > 0) scaleX else 0,
+        xNeg = if (ox < 0) scaleX else 0,
+        yPos = if (oy > 0) scaleY else 0,
+        yNeg = if (oy < 0) scaleY else 0,
     )
 }
 
@@ -2162,10 +2206,12 @@ private class HalfStickInputNode(private var params: HalfStickParams) : Modifier
             val leftStick = t.leftHalf
             val dx = ch.position.x - t.origin.x
             val dy = ch.position.y - t.origin.y
+            // Full tilt at the chosen travel, as on the on-screen sticks.
+            val travelPx = p.capPx * TouchControls.stickTravelPercent.intValue / 100f
             val r = hypot(dx, dy)
-            val scale = if (r > p.capPx) p.capPx / r else 1f
-            var nx = ((dx * scale) / p.capPx).coerceIn(-1f, 1f)
-            var ny = ((dy * scale) / p.capPx).coerceIn(-1f, 1f)
+            val scale = if (r > travelPx) travelPx / r else 1f
+            var nx = ((dx * scale) / travelPx).coerceIn(-1f, 1f)
+            var ny = ((dy * scale) / travelPx).coerceIn(-1f, 1f)
             if (ControllerMappings.stickSwapXY(leftStick)) { val tmp = nx; nx = ny; ny = tmp }
             if (ControllerMappings.stickInvertX(leftStick)) nx = -nx
             if (ControllerMappings.stickInvertY(leftStick)) ny = -ny
@@ -2571,6 +2617,10 @@ private fun EditToolbar(modifier: Modifier = Modifier) {
             }
             ToolbarChip(if (TouchControls.floatingStick.value) str("touch.editor.floatingStickOn") else str("touch.editor.floatingStickOff")) {
                 TouchControls.setFloatingStick(!TouchControls.floatingStick.value)
+            }
+            // A tap on a stick clicks it (L3 / R3); next to the other stick behaviours.
+            ToolbarChip(if (TouchControls.stickTapClick.value) str("touch.editor.stickTapOn") else str("touch.editor.stickTapOff")) {
+                TouchControls.setStickTapClick(!TouchControls.stickTapClick.value)
             }
             ToolbarChip(if (TouchControls.fullHalfSticks.value) str("touch.editor.fullHalfSticksOn") else str("touch.editor.fullHalfSticksOff")) {
                 TouchControls.setFullHalfSticks(!TouchControls.fullHalfSticks.value)

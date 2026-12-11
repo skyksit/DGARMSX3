@@ -55,7 +55,14 @@ namespace vk
 		const auto key = hash_image_properties(data->format(), data->width(), data->height(), data->depth(), data->mipmaps(), data->info.imageType, data->info.flags, data->info.sharingMode);
 		std::lock_guard lock(parent->m_cached_pool_lock);
 
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+		// The pool is trimmed only at frame end, so an image that would pass its bounds is not admitted.
+		const bool pool_full = parent->m_cached_images.size() >= parent->max_cached_image_pool_size || parent->m_cached_memory_size + data->memory->size() > 256 * 0x100000;
+
+		if (!parent->m_cache_is_exiting && !pool_full)
+#else
 		if (!parent->m_cache_is_exiting)
+#endif
 		{
 			parent->m_cached_memory_size += data->memory->size();
 			parent->m_cached_images.emplace_front(key, data);
@@ -496,6 +503,10 @@ namespace vk
 		}
 		baseclass::clear();
 
+#if defined(__APPLE__) || defined(__ANDROID__)
+		// Not held across baseclass::clear(), whose disposals take the same lock.
+		std::lock_guard lock(m_cached_pool_lock);
+#endif
 		m_cached_images.clear();
 		m_cached_memory_size = 0;
 	}
@@ -870,6 +881,44 @@ namespace vk
 		vk::get_resource_manager()->dispose(disposable);
 	}
 
+#ifdef __APPLE__
+	using surface_copy_region = rsx::copy_region_descriptor_base<vk::image*>;
+
+	static std::array<u32, 6> pack_copy_region(const surface_copy_region& region)
+	{
+		return
+		{
+			region.src_x | (u32{region.src_y} << 16),
+			region.src_w | (u32{region.src_h} << 16),
+			region.dst_x | (u32{region.dst_y} << 16),
+			region.dst_w | (u32{region.dst_h} << 16),
+			region.dst_z | (u32{region.level} << 16),
+			region.xform
+		};
+	}
+
+	static vk::render_target* single_surface_source(const rsx::simple_array<surface_copy_region>& sections)
+	{
+		return sections.size() == 1 ? dynamic_cast<vk::render_target*>(sections[0].src) : nullptr;
+	}
+
+	static void note_copy_source(vk::image* dst, const rsx::simple_array<surface_copy_region>& sections)
+	{
+		const auto surface = single_surface_source(sections);
+		dst->copied_source = surface;
+		dst->copied_source_serial = surface ? surface->write_serial : 0;
+		dst->copied_region = surface ? pack_copy_region(sections[0]) : std::array<u32, 6>{};
+	}
+
+	static bool copy_is_current(const vk::image* dst, const rsx::simple_array<surface_copy_region>& sections)
+	{
+		const auto surface = single_surface_source(sections);
+		return surface && dst->copied_source == surface &&
+			dst->copied_source_serial == surface->write_serial &&
+			dst->copied_region == pack_copy_region(sections[0]);
+	}
+
+#endif
 	vk::image_view* texture_cache::create_temporary_subresource_view_impl(
 		vk::command_buffer& cmd, vk::image* source, VkImageType image_type, VkImageViewType view_type,
 		u32 gcm_format, u16 w, u16 h, u16 d, u8 mips,
@@ -916,7 +965,17 @@ namespace vk
 			vk::change_image_layout(cmd, image.get(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 			copy_transfer_regions_impl(cmd, image.get(), region);
 			vk::change_image_layout(cmd, image.get(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+#ifdef __APPLE__
+			note_copy_source(image.get(), region);
+#endif
 		}
+#ifdef __APPLE__
+		else
+		{
+			// A reused image may still describe its last copy
+			image->copied_source = nullptr;
+		}
+#endif
 
 		// TODO: Floating reference. We can do better with some restructuring.
 		image.release();
@@ -1154,9 +1213,20 @@ namespace vk
 	void texture_cache::update_image_contents(vk::command_buffer& cmd, vk::image_view* dst_view, const deferred_subresource& desc)
 	{
 		auto dst = dst_view->image();
+#ifdef __APPLE__
+		// The copy would end the render pass, and on a tile GPU that stores and reloads every attachment
+		if (copy_is_current(dst, desc.sections_to_copy))
+		{
+			return;
+		}
+
+#endif
 		dst->push_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 		copy_transfer_regions_impl(cmd, dst, desc.sections_to_copy);
 		dst->pop_layout(cmd);
+#ifdef __APPLE__
+		note_copy_source(dst, desc.sections_to_copy);
+#endif
 	}
 
 	// Single-row textures in a linear layout (ARMSX3).
@@ -1775,6 +1845,22 @@ namespace vk
 		}
 
 		// Nuke temporary resources. They will still be visible to the GPU.
+#if defined(__APPLE__) || defined(__ANDROID__)
+		// The driver thread pushes into the pool under its lock, so swap it out and dispose outside it.
+		auto gc = vk::get_resource_manager();
+		std::deque<cached_image_t> released_images;
+		{
+			std::lock_guard pool_lock(m_cached_pool_lock);
+			released_images.swap(m_cached_images);
+			m_cached_memory_size = 0;
+		}
+
+		any_released |= !released_images.empty();
+		for (auto& img : released_images)
+		{
+			gc->dispose(img.data);
+		}
+#else
 		auto gc = vk::get_resource_manager();
 		any_released |= !m_cached_images.empty();
 		for (auto& img : m_cached_images)
@@ -1783,6 +1869,7 @@ namespace vk
 		}
 		m_cached_images.clear();
 		m_cached_memory_size = 0;
+#endif
 
 		any_released |= !m_temporary_subresource_cache.empty();
 		for (auto& e : m_temporary_subresource_cache)
@@ -1804,11 +1891,18 @@ namespace vk
 			purge_unreleased_sections();
 		}
 
+#if defined(__APPLE__) || defined(__ANDROID__)
+		if (std::lock_guard lock(m_cached_pool_lock);
+			m_cached_images.size() > max_cached_image_pool_size ||
+			m_cached_memory_size > 256 * 0x100000)
+		{
+#else
 		if (m_cached_images.size() > max_cached_image_pool_size ||
 			m_cached_memory_size > 256 * 0x100000)
 		{
 			std::lock_guard lock(m_cached_pool_lock);
 
+#endif
 			const auto new_size = m_cached_images.size() / 2;
 			for (usz i = new_size; i < m_cached_images.size(); ++i)
 			{
@@ -1908,7 +2002,14 @@ namespace vk
 
 	u32 texture_cache::get_unreleased_textures_count() const
 	{
+#if defined(__APPLE__) || defined(__ANDROID__)
+		// Taken after the baseclass call, so this never holds it while the base takes its own.
+		const u32 base_count = baseclass::get_unreleased_textures_count();
+		reader_lock lock(m_cached_pool_lock);
+		return base_count + ::size32(m_cached_images);
+#else
 		return baseclass::get_unreleased_textures_count() + ::size32(m_cached_images);
+#endif
 	}
 
 	u64 texture_cache::get_temporary_memory_in_use() const

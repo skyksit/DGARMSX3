@@ -3,10 +3,26 @@
 #include "../Common/BufferUtils.h"
 #include "../rsx_methods.h"
 #include "vkutils/buffer_object.h"
+#include "Emu/RSX/rsx_profiler.h"
 
 #include <span>
 
 #include "Emu/RSX/NV47/HW/context_accessors.define.h"
+
+namespace
+{
+	// The vertex fetch reads attribute data through texel buffer views of VK_FORMAT_R8_UINT, one byte
+	// per element, and a driver caps a view at maxTexelBufferElements. Old Mali drivers report 65536
+	// (a Mali-G76 on r26p0 did), so the first draw with more than 64 KB of vertex data stopped the
+	// renderer on a bare ensure, and the player was shown "Verification failed (object: 0x0)". Say
+	// what happened instead. GameErrorNotice explains it in the player's language: it keys on
+	// "GPU driver limit", so keep that wording.
+	[[noreturn]] void throw_vertex_view_limit(usz needed, u32 allowed)
+	{
+		fmt::throw_exception("GPU driver limit: a draw needs %u KB of vertex data and this driver allows %u KB",
+			static_cast<u32>((needed + 1023) / 1024), allowed / 1024);
+	}
+}
 
 namespace vk
 {
@@ -137,6 +153,8 @@ namespace
 			u32 upload_size = index_count * type_size;
 
 			if (emulate_restart) upload_size *= 2;
+
+			if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_index_bytes += upload_size;
 
 			VkDeviceSize offset_in_index_buffer = m_index_buffer_ring_info.alloc<64>(upload_size);
 			void* buf = m_index_buffer_ring_info.map(offset_in_index_buffer, upload_size);
@@ -273,6 +291,7 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 		if (!in_cache)
 		{
 			m_ctx->stats.vertex_cache_miss_count++;
+			if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_vertex_bytes += required.first;
 
 			persistent_offset = static_cast<u32>(m_attrib_ring_info.alloc<256>(required.first));
 			persistent_range_base = static_cast<u32>(persistent_offset);
@@ -287,6 +306,7 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 
 	if (required.second > 0)
 	{
+		if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_vertex_bytes += required.second;
 		volatile_offset = static_cast<u32>(m_attrib_ring_info.alloc<256>(required.second));
 		volatile_range_base = static_cast<u32>(volatile_offset);
 	}
@@ -350,7 +370,10 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 	{
 		if (!m_persistent_attribute_storage || !m_persistent_attribute_storage->in_range(persistent_range_base, required.first, persistent_range_base))
 		{
-			ensure(m_texbuffer_view_size >= required.first); // "Incompatible driver (MacOS?)"
+			if (m_texbuffer_view_size < required.first) [[unlikely]]
+			{
+				throw_vertex_view_limit(required.first, m_texbuffer_view_size);
+			}
 			vk::get_resource_manager()->dispose(m_persistent_attribute_storage);
 
 			//View 64M blocks at a time (different drivers will only allow a fixed viewable heap size, 64M should be safe)
@@ -364,7 +387,10 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 	{
 		if (!m_volatile_attribute_storage || !m_volatile_attribute_storage->in_range(volatile_range_base, required.second, volatile_range_base))
 		{
-			ensure(m_texbuffer_view_size >= required.second); // "Incompatible driver (MacOS?)"
+			if (m_texbuffer_view_size < required.second) [[unlikely]]
+			{
+				throw_vertex_view_limit(required.second, m_texbuffer_view_size);
+			}
 			vk::get_resource_manager()->dispose(m_volatile_attribute_storage);
 
 			const usz view_size = (volatile_range_base + m_texbuffer_view_size) > m_attrib_ring_info.size() ? m_attrib_ring_info.size() - volatile_range_base : m_texbuffer_view_size;

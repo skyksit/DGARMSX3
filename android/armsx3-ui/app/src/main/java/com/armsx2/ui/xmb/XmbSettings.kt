@@ -59,7 +59,7 @@ import kotlin.math.roundToInt
  * remembered: global from the library, the running title in game.
  */
 @Composable
-fun xmbSettingsItems(scope: SettingsScope, serial: String?, game: GameInfo? = null, inGame: Boolean = false): List<XmbNode> {
+fun xmbSettingsItems(controller: XmbController, scope: SettingsScope, serial: String?, game: GameInfo? = null, inGame: Boolean = false): List<XmbNode> {
     val forGame = game != null
     val (on, off) = xmbOnOff()
     // One collector per tab for as long as this list is up: the column is rebuilt as it recomposes,
@@ -154,7 +154,7 @@ fun xmbSettingsItems(scope: SettingsScope, serial: String?, game: GameInfo? = nu
     // The advanced tab is what a debug console's Debug Settings would hold.
     val debug = tab(SettingsCategory.Advanced, sysconf("msg_tool_debug_settings", "xmb.set.debug"), "tex_security", categoryTitle(SettingsCategory.Advanced))
     val core = xmbCoreSettingsNode(scope, serial)
-    val music = xmbMusicSettings()
+    val music = xmbMusicSettings(controller)
 
     // In a game, the running title's settings: the app's own and the firmware are for the library.
     if (forGame || inGame) return listOf(gameSettings, core, display, sound, accessory, music, network, debug)
@@ -179,7 +179,7 @@ fun xmbSettingsItems(scope: SettingsScope, serial: String?, game: GameInfo? = nu
         core,
         music,
         system,
-        xmbThemeSettings(),
+        xmbThemeSettings(controller),
         accessory,
         display,
         sound,
@@ -245,7 +245,7 @@ private fun xmbSystemIcons(): (XmbNode) -> XmbIcon? {
         val logo = XmbIcon("explore_category_game", "item_tex_ps3logo", "\u25B6")
         val byTitle = HashMap<String, XmbIcon>()
         fun put(icon: XmbIcon, vararg keys: String) = keys.forEach { byTitle[I18n.get(it)] = icon }
-        put(theme, "app.theme", "app.bg.simple", "app.bg.flurry", "app.bg.saver", "app.bg.flurry.preset", "app.bg.flux.preset",
+        put(theme, "app.theme", "app.bg.simple", "app.bg.solid", "app.bg.flurry", "app.bg.saver", "app.bg.flurry.preset", "app.bg.flux.preset",
             "app.barOpacity", "app.barColor", "app.bgDimming", "app.bgColor", "app.bgColor.rgb", "app.bgColor.monthly")
         put(music, "app.libraryMusic", "app.libraryMusic.volume", "app.libraryMusic.choose", "app.libraryMusic.reset",
             "app.pauseMusic", "app.pauseMusic.volume", "app.pauseMusic.choose", "app.pauseMusic.reset", "xmb.music.import")
@@ -317,7 +317,7 @@ internal fun xmbOnOff(): Pair<String, String> =
  * importing one, the XMB's colour, and how much of each game's own media it shows.
  */
 @Composable
-private fun xmbThemeSettings(): XmbNode {
+private fun xmbThemeSettings(controller: XmbController): XmbNode {
     val (on, off) = xmbOnOff()
     val icon = XmbIcon("explore_category_sysconf", "tex_thema", "\uD83C\uDFA8")
     val themes = LibraryBackground.saved.value
@@ -327,7 +327,7 @@ private fun xmbThemeSettings(): XmbNode {
     val themeDesc = str("xmb.theme.theme.desc")
     val importTitle = str("xmb.theme.import")
     val importDesc = str("xmb.theme.import.desc")
-    val importTheme = rememberXmbThemeImport()
+    val importTheme = rememberXmbThemeImport(controller, importTitle, icon)
     // What the theme in use brought for the XMB: its icons and its sounds, counted, or word that a
     // theme added before ARMSX3 read them, whose .p3t was not found at startup to read them from
     // (LibraryBackground.restoreXmbAssets), has only its picture until it is installed again.
@@ -353,14 +353,42 @@ private fun xmbThemeSettings(): XmbNode {
     val backgroundsDesc = str("xmb.theme.backgrounds.desc")
     val icons = str("xmb.theme.icons")
     val iconsDesc = str("xmb.theme.icons.desc")
-    // What moves behind the XMB with no theme: the console's wave, the simple 2D wave, or one of
-    // the library's screensavers. The same choice the library makes, so both stay in step.
-    val bgLabels = listOf(str("xmb.theme.background.wave"), str("xmb.theme.background.simple"), str("xmb.theme.background.saver"))
+    // Where covers come from (ARMSX2's Cover Source, its issue #1086), the library's choice: typed
+    // on the pad keyboard, as the console types; Triangle goes back to aldostools'.
+    val coverTitle = str("covers.source")
+    val coverDefault = str("covers.source.default")
+    val coverDesc = str("covers.source.desc")
+    val coverInvalid = str("covers.source.invalid")
+    fun coverNode(): XmbNode {
+        val source = com.armsx2.CoverSource
+        return XmbNode.Action(
+            "theme.coverSource", coverTitle, icon,
+            listOf(source.custom.value.ifEmpty { coverDefault }, coverDesc).joinToString("   "),
+            options = listOf(XmbOption(coverDefault) { source.set("") }),
+        ) {
+            XmbKeyboard.ask(coverTitle, source.custom.value) { typed ->
+                val v = typed.trim()
+                when {
+                    v == source.custom.value -> Unit
+                    source.valid(v) -> source.set(v)
+                    else -> XmbDialogs.target()?.tell(coverInvalid, ok, error = true)
+                }
+            }
+        }
+    }
+    // What moves behind the XMB with no theme: the console's wave, the simple 2D wave, one of the
+    // library's screensavers, or the XMB's colour alone. The same choice the library makes, so both
+    // stay in step.
+    val bgLabels = listOf(
+        str("xmb.theme.background.wave"), str("xmb.theme.background.simple"), str("xmb.theme.background.saver"),
+        str("xmb.theme.background.solid"),
+    )
     val background = XmbNode.Setting(
         key = "theme.background",
         title = str("xmb.theme.background"),
         icon = icon,
         editor = XmbEditor.Choice(bgLabels, { xmbBackground() }) { i ->
+            com.armsx2.ui.home.LibraryBackground.setSolid(i == 3)
             com.armsx2.ui.home.LibraryBackground.setFlurry(i == 2)
             com.armsx2.ui.home.LibraryBackground.setAnimated2D(i == 1)
         },
@@ -449,23 +477,22 @@ private fun xmbThemeSettings(): XmbNode {
         ) + saverNodes() + listOf(
             toggle("theme.backgrounds", backgrounds, icon, on, off, backgroundsDesc, { XmbMode.gameBackgrounds.value }) { XmbMode.setGameBackgrounds(it) },
             toggle("theme.icons", icons, icon, on, off, iconsDesc, { XmbMode.animatedIcons.value }) { XmbMode.setAnimatedIcons(it) },
+            coverNode(),
         )
     }
 }
 
 /**
- * Import Theme: the system picker, then the theme imported as the library imports one (its
- * background, and now its XMB icons and sounds too), kept with the library's saved backgrounds
- * and made the XMB's theme. The library's own background is left as it is.
+ * Import Theme: a .p3t from the XMB's own browser (the system picker where it cannot be used), then
+ * the theme imported as the library imports one (its background, and now its XMB icons and sounds
+ * too), kept with the library's saved backgrounds and made the XMB's theme. The library's own
+ * background is left as it is.
  */
 @Composable
-private fun rememberXmbThemeImport(): () -> Unit {
+private fun rememberXmbThemeImport(controller: XmbController, title: String, icon: XmbIcon): () -> Unit {
     val context = LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    val picker = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
-    ) { picked ->
-        if (picked == null) return@rememberLauncherForActivityResult
+    fun import(picked: android.net.Uri) {
         scope.launch {
             val (message, kept) = withContext(Dispatchers.IO) {
                 if (!LibraryBackground.isTheme(context, picked)) return@withContext "xmb.theme.notTheme" to null
@@ -482,10 +509,19 @@ private fun rememberXmbThemeImport(): () -> Unit {
             message?.let { android.widget.Toast.makeText(context, I18n.get(it), android.widget.Toast.LENGTH_LONG).show() }
         }
     }
+    val picker = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+    ) { picked -> if (picked != null) import(picked) }
+    val xmbPicker = rememberXmbPicker(controller)
     return {
-        com.armsx2.ui.common.SystemPickers.launchWithFallback(picker, arrayOf("*/*")) {
-            android.widget.Toast.makeText(context, I18n.get("browse.noSystemPicker"), android.widget.Toast.LENGTH_LONG).show()
-        }
+        xmbPicker.pick(
+            "settings.theme.browse", title, icon, setOf("p3t"), icon,
+            system = {
+                com.armsx2.ui.common.SystemPickers.launchWithFallback(picker, arrayOf("*/*")) {
+                    android.widget.Toast.makeText(context, I18n.get("browse.noSystemPicker"), android.widget.Toast.LENGTH_LONG).show()
+                }
+            },
+        ) { files -> files.firstOrNull()?.let { import(android.net.Uri.fromFile(it)) } }
     }
 }
 
@@ -784,8 +820,12 @@ object XmbCoreSettings {
     }
 }
 
-/** XMB mode's background with no theme: 0 the console's wave, 1 the simple 2D wave, 2 a screensaver. */
+/**
+ * XMB mode's background with no theme: 0 the console's wave, 1 the simple 2D wave, 2 a screensaver,
+ * 3 the XMB's colour alone. In the order the backdrop takes them (LibraryBackdrop).
+ */
 internal fun xmbBackground(): Int = when {
+    com.armsx2.ui.home.LibraryBackground.solid.value -> 3
     com.armsx2.ui.home.LibraryBackground.flurry.value -> 2
     com.armsx2.ui.home.LibraryBackground.animated2D.value -> 1
     else -> 0

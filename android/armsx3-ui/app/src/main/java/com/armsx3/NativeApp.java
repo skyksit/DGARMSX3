@@ -444,6 +444,26 @@ public final class NativeApp {
         pushRenderPosition();
     }
 
+    /** Cardboard VR (see Settings.cardboardVr): the picture twice, side by side, for a phone in a VR
+     *  headset. Sent whole on every change, from applyTo, like the render position above. */
+    public static void setCardboardVr(boolean on, int size, int spacing, int vertical) {
+        try {
+            com.armsx3.core.ARMSX3.Companion.getInstance().setCardboardVr(on, size, spacing, vertical);
+        } catch (Throwable ignored) {
+            // A core without the symbol shows the single picture, as before.
+        }
+    }
+
+    /** Vertical Stretch (see Settings.stretchY): the picture's height in percent of the fitted
+     *  picture's, 10-300. Sent on every change, from applyTo, like Cardboard VR above. */
+    public static void setVerticalStretch(int percent) {
+        try {
+            com.armsx3.core.ARMSX3.Companion.getInstance().setVerticalStretch(percent);
+        } catch (Throwable ignored) {
+            // A core without the symbol shows the picture as fitted, as before.
+        }
+    }
+
     // ===== Audio =====
 
     /**

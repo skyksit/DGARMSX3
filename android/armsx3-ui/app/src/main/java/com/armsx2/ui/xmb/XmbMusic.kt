@@ -1,6 +1,5 @@
 package com.armsx2.ui.xmb
 
-import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -8,9 +7,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.armsx2.LibraryMusic
@@ -19,7 +20,7 @@ import com.armsx2.PauseMusic
 import com.armsx2.TrophySound
 import com.armsx2.i18n.I18n
 import com.armsx2.i18n.str
-import com.armsx3.core.ARMSX3
+import com.armsx2.ui.common.SystemPickers
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -29,43 +30,25 @@ import kotlin.math.roundToInt
 /**
  * The XMB's music: the Music column as the console's music player, and Music Settings.
  *
- * The column lists the tracks in the music folder (ARMSX3's data folder, music/), with the app's
- * own track first. Cross on a track plays it as the music behind the XMB, and on the one playing
- * pauses or plays it; Triangle makes it the pause menu's music, or deletes it. Import Music copies
- * audio files in with the system picker. Playing goes through LibraryMusic, as the library's music
- * always has, so the choice holds across the app.
- */
-object XmbMusicLibrary {
-    private val AUDIO = setOf("mp3", "ogg", "oga", "opus", "m4a", "aac", "flac", "wav", "mid", "midi", "3gp", "amr")
-
-    fun folder(): File = File(ARMSX3.rootDirectory, "music").apply { mkdirs() }
-
-    fun tracks(): List<File> =
-        folder().listFiles()
-            ?.filter { it.isFile && it.length() > 0 && it.extension.lowercase() in AUDIO }
-            ?.sortedBy { it.name.lowercase() }
-            ?: emptyList()
-
-    /** Copy picked files into the folder; how many came in. IO thread. */
-    fun import(context: Context, uris: List<Uri>): Int = uris.count { uri ->
-        runCatching {
-            val name = androidx.documentfile.provider.DocumentFile.fromSingleUri(context, uri)?.name
-                ?.replace('/', '_')?.takeIf { it.isNotBlank() } ?: "track-${System.currentTimeMillis()}.mp3"
-            var target = File(folder(), name)
-            var n = 1
-            while (target.exists()) target = File(folder(), "${name.substringBeforeLast('.')} (${n++}).${name.substringAfterLast('.', "mp3")}")
-            context.contentResolver.openInputStream(uri)?.use { ins -> target.outputStream().use { ins.copyTo(it) } } != null &&
-                target.length() > 0
-        }.getOrDefault(false)
-    }
-}
-
-/**
- * The Music column. At home it plays the library's music; over a game, the pause menu's, which
- * is the music playing there, so picking a track changes what plays behind the in-game XMB.
+ * The column lists the music folder (ARMSX3's data folder, music/; see [XmbMusicLibrary]) as the
+ * console does: its albums as folders under their covers, then the songs that belong to no album,
+ * with the app's own track and the playlists before them. Cross on a song plays it and the rest of
+ * its album or list after it, as the music behind the XMB; on the song playing it opens Now Playing,
+ * the player with its controls and visualizer, which also heads the column while a song is on.
+ * Triangle adds a song to a playlist, makes it the pause menu's music, deletes it, or changes its
+ * album's cover (an album's own Triangle too), for all its songs. Import Music copies songs in with
+ * the system picker, a .zip unpacked as an album; Import Album a whole folder, covers and all, or a
+ * .zip; Add Folder plays a folder's songs where they are, on the device or a drive, without copying
+ * them (its songs join the albums, and the folder is listed with Remove from Music at its end).
+ * Where ARMSX3 reads the storage itself, every pick here goes through the XMB's own browser
+ * ([XmbPicker]), which reaches internal storage and its Download folder. Playing goes
+ * through LibraryMusic, as the library's music always has, so the choice holds across the app.
+ *
+ * Over a game the column is the pause menu's music instead: the song picked there is the one the
+ * pause menu plays, on its own.
  */
 @Composable
-fun xmbMusicColumn(controller: XmbController, inGame: Boolean = false): XmbColumn {
+fun xmbMusicColumn(controller: XmbController, inGame: Boolean = false, shown: Boolean = false): XmbColumn {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
     val full = "explore_plugin_full"
@@ -73,31 +56,52 @@ fun xmbMusicColumn(controller: XmbController, inGame: Boolean = false): XmbColum
     val yes = fw(full, "msg_yes", "xmb.yes")
     val no = fw(full, "msg_no", "xmb.no")
     var refresh by remember { mutableIntStateOf(0) }
-    val tracks by produceState(emptyList<File>(), refresh) {
-        value = withContext(Dispatchers.IO) { XmbMusicLibrary.tracks() }
+    // Coming into view, the column reads the music folder again (only songs that changed are read
+    // afresh): songs copied in from elsewhere show.
+    LaunchedEffect(shown) { if (shown) refresh++ }
+    val library by produceState(XmbMusicLibrary.library.value, refresh) {
+        value = withContext(Dispatchers.IO) { XmbMusicLibrary.scan(context) }
     }
-    // The player this column drives: the library's music, or over a game the pause menu's.
-    val playing = if (inGame) PauseMusic.enabled.value else LibraryMusic.enabled.value
-    val current = if (inGame) PauseMusic.customName.value else LibraryMusic.customName.value
+    // The player this column drives: the library's music, or over a game the pause menu's. Its state
+    // is read where it is used rather than once here: an open album's songs are built as its list
+    // is drawn, not when this column is, and have to follow the player as it moves on.
     fun play(on: Boolean) = if (inGame) PauseMusic.set(context, on) else LibraryMusic.set(context, on)
     fun useBuiltin() = if (inGame) PauseMusic.clearCustomTrack(context) else LibraryMusic.clearCustomTrack(context)
-    fun useTrack(file: File) {
-        if (inGame) PauseMusic.setCustomTrack(context, Uri.fromFile(file), file.name)
-        else LibraryMusic.setCustomTrack(context, Uri.fromFile(file), file.name)
-    }
     fun enabledNow() = if (inGame) PauseMusic.enabled.value else LibraryMusic.enabled.value
+    fun playingNow() = enabledNow() && (inGame || !LibraryMusic.userPaused.value)
+    fun currentName() = if (inGame) PauseMusic.customName.value else LibraryMusic.customName.value
+    fun currentSong() = if (inGame) null else LibraryMusic.current()
+    // At home the song playing is the playlist's; over a game, the pause menu's one track.
+    fun isCurrent(song: String, name: String) =
+        if (inGame) currentName() == name else enabledNow() && currentSong() == song
+    fun uriOf(song: String): Uri = if (LibraryMusic.isDocument(song)) Uri.parse(song) else Uri.fromFile(File(song))
+    fun nameOf(song: String) = library?.byId?.get(song)?.name ?: LibraryMusic.songName(song)
     val nowPlaying = fw(full, "msg_play", "action.play")
     val paused = fw(full, "msg_pause", "xmb.music.paused")
     val builtin = str("xmb.music.builtin")
     val importTitle = str("xmb.music.import")
     val importDesc = str("xmb.music.import.desc")
     val imported = str("xmb.music.imported")
+    val importAlbumTitle = str("xmb.music.importAlbum")
+    val importAlbumDesc = str("xmb.music.importAlbum.desc")
+    val addFolderTitle = str("xmb.video.addFolder")
+    val addFolderDesc = str("xmb.music.addFolder.desc")
+    val removeFolderTitle = str("xmb.music.removeFolder")
+    val noTitles = fw(full, "msg_error_no_title", "xmb.video.none")
+    val folderIcon = XmbIcon("explore_category_video", "item_tex_plain_folder", "📁")
+    val nowPlayingTitle = str("xmb.music.nowPlaying")
+    val variousArtists = fw(full, "msg_various_artists", "xmb.music.variousArtists")
+    val tracksCount = fw(full, "msg_tracks_count_value", "xmb.music.tracks")
     // Triangle offers the other player: the pause menu's at home, the library's over a game.
     val asOther = str(if (inGame) "xmb.music.asLibrary" else "xmb.music.asPause")
     val deleteTitle = str("action.delete")
     val deleteAsk = str("xmb.music.delete.ask")
+    val changeCover = str("xmb.music.changeCover")
+    val originalCover = str("xmb.music.originalCover")
     val trackIcon = XmbIcon("explore_category_music", "music_tex_default", "♪")
     val pausedIcon = XmbIcon("explore_category_music", "music_tex_album_default", "♪")
+    val albumIcon = XmbIcon("explore_category_music", "music_tex_album_default", "♪")
+    val nowIcon = XmbIcon("explore_category_music", "tex_now_playing", "▶")
     val listIcon = XmbIcon("explore_category_music", "tex_playlist", "♫")
     val addToList = str("xmb.playlist.add")
     val removeFromList = str("xmb.playlist.remove")
@@ -112,16 +116,22 @@ fun xmbMusicColumn(controller: XmbController, inGame: Boolean = false): XmbColum
     val addSongs = str("xmb.playlist.addSongs")
     val (onWord, offWord) = xmbOnOff()
     LaunchedEffect(Unit) { withContext(Dispatchers.IO) { XmbPlaylists.load() } }
-    // A playlist plays in order at home; over a game the pause menu's music has one track, the one picked.
-    fun playList(files: List<File>, start: Int) {
-        val file = files.getOrNull(start) ?: return
+
+    fun openNowPlaying() {
+        controller.panel = XmbNode.Panel("music.nowplaying", nowPlayingTitle, nowIcon, fullscreen = true) { close -> XmbNowPlaying(close) }
+    }
+
+    // Over a game a song is the pause menu's one track; at home a list plays on from the song picked.
+    fun playList(songs: List<String>, start: Int) {
+        val song = songs.getOrNull(start) ?: return
         if (inGame) {
+            val name = nameOf(song)
             scope.launch {
-                withContext(Dispatchers.IO) { useTrack(file) }
+                withContext(Dispatchers.IO) { PauseMusic.setCustomTrack(context, uriOf(song), name) }
                 if (!enabledNow()) play(true)
             }
         } else {
-            LibraryMusic.playQueue(context, files, start)
+            LibraryMusic.playQueue(context, songs, start)
         }
     }
 
@@ -130,27 +140,189 @@ fun xmbMusicColumn(controller: XmbController, inGame: Boolean = false): XmbColum
         scope.launch {
             val n = withContext(Dispatchers.IO) { XmbMusicLibrary.import(context, uris) }
             refresh++
-            controller.tell(imported.format(n), ok)
+            controller.tell(imported.format(n), ok, error = n == 0)
+        }
+    }
+    val albumImporter = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val n = withContext(Dispatchers.IO) { XmbMusicLibrary.importFolder(context, uri) }
+            refresh++
+            controller.tell(imported.format(n), ok, error = n == 0)
+        }
+    }
+    // Add Folder: the folder is kept and read where it is; one with no songs says so.
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val songs = withContext(Dispatchers.IO) {
+                XmbMusicLibrary.addFolder(context, uri)
+                XmbMusicLibrary.scan(context).inFolder(uri).size
+            }
+            refresh++
+            if (songs == 0) controller.tell(noTitles, ok, error = true)
         }
     }
 
+    // The XMB's own browser for every pick here, the system's pickers where it cannot be used.
+    val picker = rememberXmbPicker(controller)
+    val zipTypes = arrayOf("application/zip", "application/x-zip-compressed")
+    // Import Music: songs, and a .zip unpacked as an album, as many as are ticked.
+    fun importMusic() = picker.pick(
+        "music.import.browse", importTitle, trackIcon, XmbMediaFormats.AUDIO + "zip", trackIcon, multiple = true,
+        system = { importer.launch(arrayOf("audio/*") + zipTypes) },
+    ) { files ->
+        scope.launch {
+            val n = withContext(Dispatchers.IO) { XmbMusicLibrary.importFiles(files) }
+            refresh++
+            controller.tell(imported.format(n), ok, error = n == 0)
+        }
+    }
+    // Import Album: a folder, copied in as it is, or a .zip, unpacked.
+    fun importAlbum() = picker.pick(
+        "music.importAlbum.browse", importAlbumTitle, albumIcon, setOf("zip"), albumIcon, folders = true,
+        system = { albumImporter.launch(null) },
+    ) { files ->
+        val f = files.firstOrNull() ?: return@pick
+        scope.launch {
+            val n = withContext(Dispatchers.IO) {
+                if (f.isDirectory) XmbMusicLibrary.importDir(f) else XmbMusicLibrary.importZip(f.name, f) { f.inputStream() }
+            }
+            refresh++
+            controller.tell(imported.format(n), ok, error = n == 0)
+        }
+    }
+    // Add Folder: the folder shown, or the one a song taken is in.
+    fun addFolder() = picker.pick(
+        "music.addFolder.browse", addFolderTitle, folderIcon, XmbMediaFormats.AUDIO, trackIcon, folders = true,
+        system = { folderPicker.launch(null) },
+    ) { files ->
+        val f = files.firstOrNull() ?: return@pick
+        val dir = if (f.isDirectory) f else f.parentFile ?: return@pick
+        scope.launch {
+            val uri = Uri.fromFile(dir)
+            val songs = withContext(Dispatchers.IO) {
+                XmbMusicLibrary.addFolder(context, uri)
+                XmbMusicLibrary.scan(context).inFolder(uri).size
+            }
+            refresh++
+            if (songs == 0) controller.tell(noTitles, ok, error = true)
+        }
+    }
+
+    // Change Cover: the album's, so every song of the album shows it.
+    var coverFor by rememberSaveable { mutableStateOf<String?>(null) }
+    fun setCover(key: String, read: () -> ByteArray?) {
+        scope.launch {
+            val done = withContext(Dispatchers.IO) { runCatching { read() }.getOrNull()?.let { XmbMusicLibrary.setCover(context, key, it) } == true }
+            if (done) refresh++ else XmbSounds.play(XmbSounds.Sfx.ERROR)
+        }
+    }
+    val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val key = coverFor ?: return@rememberLauncherForActivityResult
+        coverFor = null
+        if (uri != null) setCover(key) { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }
+    }
+    fun chooseCover(key: String) = picker.pick(
+        "music.cover.browse", changeCover, albumIcon, setOf("jpg", "jpeg", "png", "webp"),
+        XmbIcon("explore_category_photo", "photo_tex_default", "🖼"),
+        system = {
+            coverFor = key
+            SystemPickers.launchWithFallback(coverPicker, arrayOf("image/*")) { coverFor = null }
+        },
+    ) { files -> files.firstOrNull()?.let { f -> setCover(key) { f.readBytes() } } }
+    fun coverOptions(key: String): List<XmbOption> = listOfNotNull(
+        XmbOption(changeCover) { chooseCover(key) },
+        if (library?.chosen(key) == true) {
+            XmbOption(originalCover) {
+                scope.launch {
+                    withContext(Dispatchers.IO) { XmbMusicLibrary.clearCover(context, key) }
+                    refresh++
+                }
+            }
+        } else {
+            null
+        },
+    )
+
     fun status(isCurrent: Boolean) = when {
         !isCurrent -> null
-        playing -> nowPlaying
+        playingNow() -> nowPlaying
         else -> paused
     }
 
+    fun songIcon(song: String, name: String, current: Boolean): XmbIcon =
+        library?.coverOf(song)?.let { XmbIcon(file = it, glyph = "♪") }
+            ?: if (current && playingNow()) trackIcon else XmbIcon("explore_category_music", XmbMusicLibrary.formatIcon(name), "♪")
+
+    // A song (its path, or its content Uri in an added folder): Cross plays it and on through [list]
+    // from it (or opens Now Playing on the one playing), Triangle has its playlist and pause-menu
+    // options, and Delete for a song in the music folder (an added folder's songs are the player's own).
+    fun songNode(prefix: String, title: String, sub: String?, song: String, list: List<String>, i: Int, extra: List<XmbOption> = emptyList()): XmbNode.Action {
+        val name = nameOf(song)
+        val current = isCurrent(song, name)
+        val options = extra + listOfNotNull(
+            XmbOption(addToList) { XmbPlaylists.offer(controller, XmbPlaylists.Kind.Music, song) },
+            XmbOption(asOther) {
+                scope.launch(Dispatchers.IO) {
+                    if (inGame) {
+                        LibraryMusic.setCustomTrack(context, uriOf(song), name)
+                    } else {
+                        PauseMusic.setCustomTrack(context, uriOf(song), name)
+                        if (!PauseMusic.enabled.value) withContext(Dispatchers.Main) { PauseMusic.set(context, true) }
+                    }
+                }
+            },
+            if (!XmbMusicLibrary.owns(song)) null else XmbOption(deleteTitle) {
+                controller.ask(deleteAsk.format(title), yes, no, focusNo = true) {
+                    scope.launch {
+                        withContext(Dispatchers.IO) { File(song).delete() }
+                        if (current) useBuiltin()
+                        refresh++
+                    }
+                }
+            },
+        ) + library?.coverKey(song)?.let(::coverOptions).orEmpty()
+        return XmbNode.Action("$prefix.$i.$name", title, songIcon(song, name, current), status(current) ?: sub, options) {
+            when {
+                inGame && current -> play(!playingNow())
+                !inGame && current -> openNowPlaying()
+                else -> playList(list, i)
+            }
+        }
+    }
+
+    fun trackSub(t: XmbMusicLibrary.Track) = listOfNotNull(t.artist, xmbLength(t.durationMs).ifEmpty { null }).joinToString("   ")
+
     val items = buildList {
-        add(xmbMusicSettings())
-        add(XmbNode.Action("music.import", importTitle, trackIcon, importDesc) { importer.launch(arrayOf("audio/*")) })
-        val builtinCurrent = current == null
+        // Now Playing heads the column while a song of the player's is on, as the console's does.
+        val nowSong = currentSong()?.takeIf { enabledNow() }
+        if (nowSong != null) {
+            val t = library?.byId?.get(nowSong)
+            add(
+                XmbNode.Action(
+                    "music.now",
+                    t?.title ?: nameOf(nowSong).substringBeforeLast('.'),
+                    library?.coverOf(nowSong)?.let { XmbIcon(file = it, glyph = "▶") } ?: nowIcon,
+                    listOfNotNull(nowPlayingTitle, t?.artist, if (playingNow()) null else paused).joinToString("   "),
+                ) { openNowPlaying() },
+            )
+        }
+        add(xmbMusicSettings(controller))
+        add(XmbNode.Action("music.import", importTitle, trackIcon, importDesc) { importMusic() })
+        add(XmbNode.Action("music.importAlbum", importAlbumTitle, albumIcon, importAlbumDesc) { importAlbum() })
+        if (!inGame) add(XmbNode.Action("music.addFolder", addFolderTitle, folderIcon, addFolderDesc) { addFolder() })
+        val builtinCurrent = currentName() == null && (inGame || LibraryMusic.queue.value.isEmpty())
         add(
-            XmbNode.Action("music.builtin", builtin, if (builtinCurrent && playing) trackIcon else pausedIcon, status(builtinCurrent)) {
-                if (builtinCurrent) {
-                    play(!playing)
-                } else {
-                    useBuiltin()
-                    if (!playing) play(true)
+            XmbNode.Action("music.builtin", builtin, if (builtinCurrent && playingNow()) trackIcon else pausedIcon, status(builtinCurrent)) {
+                when {
+                    builtinCurrent && inGame -> play(!playingNow())
+                    builtinCurrent && !enabledNow() -> play(true)
+                    builtinCurrent -> LibraryMusic.playPause(context)
+                    else -> {
+                        useBuiltin()
+                        if (!enabledNow()) play(true)
+                    }
                 }
             },
         )
@@ -158,33 +330,33 @@ fun xmbMusicColumn(controller: XmbController, inGame: Boolean = false): XmbColum
         // with a switch), its songs, and Delete Playlist.
         fun playlist(name: String) =
                 XmbNode.Folder("music.playlist.$name", name, listIcon, trackCount.format(XmbPlaylists.music.value[name].orEmpty().size), live = true) {
-                    val files = XmbPlaylists.files(XmbPlaylists.Kind.Music, name)
+                    val songs = XmbPlaylists.songs(name) { library?.byId?.containsKey(it) == true }
                     buildList {
-                        if (files.isEmpty()) add(XmbNode.Action("music.playlist.$name.none", emptyList, listIcon) {})
-                        else add(XmbNode.Action("music.playlist.$name.all", playAll, trackIcon) { playList(files, 0) })
+                        if (songs.isEmpty()) add(XmbNode.Action("music.playlist.$name.none", emptyList, listIcon) {})
+                        else add(XmbNode.Action("music.playlist.$name.all", playAll, trackIcon) { playList(songs, 0) })
                         add(
                             XmbNode.Folder("music.playlist.$name.add", addSongs, listIcon, live = true) {
-                                tracks.map { f ->
-                                    val inList = { f.absolutePath in XmbPlaylists.music.value[name].orEmpty() }
+                                library?.all.orEmpty().map { t ->
+                                    val inList = { t.id in XmbPlaylists.music.value[name].orEmpty() }
                                     XmbNode.Setting(
-                                        "music.playlist.$name.add.${f.name}", f.nameWithoutExtension, pausedIcon,
+                                        "music.playlist.$name.add.${t.id}", t.title,
+                                        library?.coverOf(t.id)?.let { XmbIcon(file = it, glyph = "♪") } ?: pausedIcon,
                                         XmbEditor.Toggle(inList) { on ->
-                                            if (on) XmbPlaylists.add(XmbPlaylists.Kind.Music, name, f.absolutePath)
-                                            else XmbPlaylists.remove(XmbPlaylists.Kind.Music, name, f.absolutePath)
+                                            if (on) XmbPlaylists.add(XmbPlaylists.Kind.Music, name, t.id)
+                                            else XmbPlaylists.remove(XmbPlaylists.Kind.Music, name, t.id)
                                         },
                                         { if (inList()) onWord else offWord },
                                     )
                                 }
                             },
                         )
-                        files.forEachIndexed { i, f ->
-                            val on = current == f.name
+                        songs.forEachIndexed { i, song ->
+                            val t = library?.byId?.get(song)
                             add(
-                                XmbNode.Action(
-                                    "music.playlist.$name.$i.${f.name}", f.nameWithoutExtension,
-                                    if (on && playing) trackIcon else pausedIcon, status(on),
-                                    listOf(XmbOption(removeFromList) { XmbPlaylists.remove(XmbPlaylists.Kind.Music, name, f.absolutePath) }),
-                                ) { if (on) play(!playing) else playList(files, i) },
+                                songNode(
+                                    "music.playlist.$name", t?.title ?: nameOf(song).substringBeforeLast('.'), t?.let(::trackSub), song, songs, i,
+                                    listOf(XmbOption(removeFromList) { XmbPlaylists.remove(XmbPlaylists.Kind.Music, name, song) }),
+                                ),
                             )
                         }
                         add(XmbNode.Action("music.playlist.$name.delete", deleteList, listIcon) {
@@ -201,52 +373,53 @@ fun xmbMusicColumn(controller: XmbController, inGame: Boolean = false): XmbColum
                 ) + XmbPlaylists.music.value.keys.map(::playlist)
             },
         )
-        tracks.forEach { file ->
-            val isCurrent = current == file.name
-            val title = file.name.substringBeforeLast('.')
-            val options = listOf(
-                XmbOption(addToList) { XmbPlaylists.offer(controller, XmbPlaylists.Kind.Music, file.absolutePath) },
-                XmbOption(asOther) {
-                    scope.launch(Dispatchers.IO) {
-                        if (inGame) {
-                            LibraryMusic.setCustomTrack(context, Uri.fromFile(file), file.name)
-                        } else {
-                            PauseMusic.setCustomTrack(context, Uri.fromFile(file), file.name)
-                            if (!PauseMusic.enabled.value) withContext(Dispatchers.Main) { PauseMusic.set(context, true) }
-                        }
-                    }
-                },
-                XmbOption(deleteTitle) {
-                    controller.ask(deleteAsk.format(title), yes, no, focusNo = true) {
-                        scope.launch {
-                            withContext(Dispatchers.IO) { file.delete() }
-                            if (isCurrent) useBuiltin()
+        val lib = library
+        // Each added folder: its songs where they are, album by album, then Remove from Music.
+        if (!inGame) XmbMusicLibrary.folders.value.forEach { f ->
+            val inFolder = lib?.inFolder(f.uri).orEmpty()
+            add(
+                XmbNode.Folder("music.folder.${f.uri}", f.name, folderIcon, tracksCount.replace("%1", inFolder.size.toString()), live = true) {
+                    val songs = inFolder.map { it.id }
+                    inFolder.mapIndexed { i, t -> songNode("music.folder.${f.uri}", t.title, trackSub(t), t.id, songs, i) } +
+                        XmbNode.Action("music.folder.${f.uri}.remove", removeFolderTitle, folderIcon) {
+                            XmbMusicLibrary.removeFolder(context, f.uri)
+                            controller.back()
                             refresh++
                         }
-                    }
                 },
             )
+        }
+        // Each album a folder under its cover: its songs in disc and track order.
+        lib?.albums?.forEach { a ->
+            val songs = a.tracks.map { it.id }
             add(
-                XmbNode.Action("music.track.${file.name}", title, if (isCurrent && playing) trackIcon else pausedIcon, status(isCurrent), options) {
-                    if (isCurrent) {
-                        play(!playing)
-                    } else {
-                        scope.launch {
-                            withContext(Dispatchers.IO) { useTrack(file) }
-                            if (!enabledNow()) play(true)
-                        }
+                XmbNode.Folder(
+                    "music.album.${a.key}",
+                    a.title,
+                    a.cover?.let { XmbIcon(file = it, glyph = "♪") } ?: albumIcon,
+                    listOf(a.artist ?: variousArtists, tracksCount.replace("%1", a.tracks.size.toString())).joinToString("   "),
+                    live = true,
+                    options = coverOptions(XmbMusicLibrary.albumCoverKey(a)),
+                ) {
+                    a.tracks.mapIndexed { i, t ->
+                        // An album of one artist names the length; of several, whose song it is too.
+                        val sub = if (a.artist != null) xmbLength(t.durationMs).ifEmpty { null } else trackSub(t)
+                        songNode("music.album.${a.key}", t.title, sub, t.id, songs, i)
                     }
                 },
             )
         }
+        val loose = lib?.loose.orEmpty()
+        val looseSongs = loose.map { it.id }
+        loose.forEachIndexed { i, t -> add(songNode("music.track", t.title, trackSub(t), t.id, looseSongs, i)) }
     }
     return XmbColumn(
         key = "music",
         title = fw("xmb_ingame", "msg_music", "xmb.cat.music"),
         icon = XmbIcon("xmb_ingame", "tex_music", "♫"),
         items = items,
-        // The track playing, as the console's player opens on it.
-        defaultFocus = 3 + (tracks.indexOfFirst { it.name == current } + 1).coerceAtLeast(0),
+        // Now Playing, or the app's own track, as the console's player opens on what is playing.
+        defaultFocus = items.indexOfFirst { it.key == "music.now" }.takeIf { it >= 0 } ?: items.indexOfFirst { it.key == "music.builtin" }.coerceAtLeast(0),
     )
 }
 
@@ -256,7 +429,7 @@ fun xmbMusicColumn(controller: XmbController, inGame: Boolean = false): XmbColum
  * settings screen has them.
  */
 @Composable
-fun xmbMusicSettings(): XmbNode {
+fun xmbMusicSettings(controller: XmbController): XmbNode {
     val context = LocalContext.current.applicationContext
     val (on, off) = xmbOnOff()
     val icon = XmbIcon("explore_category_sysconf", "tex_music", "♪")
@@ -291,25 +464,38 @@ fun xmbMusicSettings(): XmbNode {
     val trophyCurrent = str("app.trophySound.current")
     val trophyNone = str("app.trophySound.none")
 
-    fun named(uri: Uri) = androidx.documentfile.provider.DocumentFile.fromSingleUri(context, uri)?.name ?: "Custom track"
+    fun named(uri: Uri) = pickedName(context, uri) ?: "Custom track"
     val libraryPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) LibraryMusic.setCustomTrack(context, uri, named(uri))
     }
     val pausePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) PauseMusic.setCustomTrack(context, uri, named(uri))
     }
+    fun soundsImported(n: Int) = android.widget.Toast.makeText(
+        context,
+        if (n > 0) I18n.get("app.menuSfx.imported").format(n) else I18n.get("app.menuSfx.importNone"),
+        android.widget.Toast.LENGTH_LONG,
+    ).show()
     val soundsPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) {
-            val n = MenuSfx.importFromTree(context, uri)
-            android.widget.Toast.makeText(
-                context,
-                if (n > 0) I18n.get("app.menuSfx.imported").format(n) else I18n.get("app.menuSfx.importNone"),
-                android.widget.Toast.LENGTH_LONG,
-            ).show()
-        }
+        if (uri != null) soundsImported(MenuSfx.importFromTree(context, uri))
     }
     val trophyPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null && TrophySound.import(context, uri)) TrophySound.preview()
+    }
+    // The XMB's own browser for each, the system's pickers where it cannot be used.
+    val picker = rememberXmbPicker(controller)
+    val songIcon = XmbIcon("explore_category_music", "music_tex_default", "♪")
+    fun chooseTrack(key: String, title: String, system: () -> Unit, take: (Uri) -> Unit) =
+        picker.pick(key, title, icon, XmbMediaFormats.AUDIO, songIcon, system = system) { files ->
+            files.firstOrNull()?.let { take(Uri.fromFile(it)) }
+        }
+    // A pack is a folder of sounds named for what they play on.
+    fun chooseSounds() = picker.pick(
+        "music.sfx.browse", soundsChoose, icon, XmbMediaFormats.AUDIO, songIcon, folders = true,
+        system = { soundsPicker.launch(null) },
+    ) { files ->
+        val f = files.firstOrNull() ?: return@pick
+        soundsImported(MenuSfx.importFromDir(context, if (f.isDirectory) f else f.parentFile ?: return@pick))
     }
 
     return XmbNode.Folder(
@@ -326,7 +512,9 @@ fun xmbMusicSettings(): XmbNode {
                 add(volume("music.library.volume", libraryVolume, icon, { LibraryMusic.volumePercent.value }) { LibraryMusic.setVolume(it) })
                 val name = LibraryMusic.customName.value
                 add(XmbNode.Action("music.library.choose", libraryChoose, icon, name?.let { libraryCurrent.format(it) } ?: libraryDefault) {
-                    libraryPicker.launch(arrayOf("audio/*"))
+                    chooseTrack("music.library.browse", libraryChoose, { libraryPicker.launch(arrayOf("audio/*")) }) { uri ->
+                        LibraryMusic.setCustomTrack(context, uri, named(uri))
+                    }
                 })
                 if (name != null) add(XmbNode.Action("music.library.reset", libraryReset, icon) { LibraryMusic.clearCustomTrack(context) })
             }
@@ -335,19 +523,23 @@ fun xmbMusicSettings(): XmbNode {
                 add(volume("music.pause.volume", pauseVolume, icon, { PauseMusic.volumePercent.value }) { PauseMusic.setVolume(it) })
                 val name = PauseMusic.customName.value
                 add(XmbNode.Action("music.pause.choose", pauseChoose, icon, name?.let { pauseCurrent.format(it) } ?: pauseDefault) {
-                    pausePicker.launch(arrayOf("audio/*"))
+                    chooseTrack("music.pause.browse", pauseChoose, { pausePicker.launch(arrayOf("audio/*")) }) { uri ->
+                        PauseMusic.setCustomTrack(context, uri, named(uri))
+                    }
                 })
                 if (name != null) add(XmbNode.Action("music.pause.reset", pauseReset, icon) { PauseMusic.clearCustomTrack(context) })
             }
             add(onOff("music.sfx", sounds, icon, on, off, soundsDesc, { MenuSfx.enabled.value }) { MenuSfx.set(context, it) })
             if (MenuSfx.enabled.value) {
                 add(volume("music.sfx.volume", soundsVolume, icon, { MenuSfx.volumePercent.value }) { MenuSfx.setVolume(it) })
-                add(XmbNode.Action("music.sfx.choose", soundsChoose, icon, soundsHint) { soundsPicker.launch(null) })
+                add(XmbNode.Action("music.sfx.choose", soundsChoose, icon, soundsHint) { chooseSounds() })
                 if (MenuSfx.packName.value != null) add(XmbNode.Action("music.sfx.reset", soundsReset, icon) { MenuSfx.clear(context) })
             }
             val chosen = TrophySound.fileName.value
             add(XmbNode.Action("music.trophy.choose", "$trophy: $trophyChoose", icon, chosen?.let { trophyCurrent.format(it) } ?: trophyNone) {
-                trophyPicker.launch(arrayOf("audio/*"))
+                chooseTrack("music.trophy.browse", "$trophy: $trophyChoose", { trophyPicker.launch(arrayOf("audio/*")) }) { uri ->
+                    if (TrophySound.import(context, uri)) TrophySound.preview()
+                }
             })
             if (chosen != null) {
                 add(volume("music.trophy.volume", trophyVolume, icon, { TrophySound.volumePercent.value }) { TrophySound.setVolume(it) })

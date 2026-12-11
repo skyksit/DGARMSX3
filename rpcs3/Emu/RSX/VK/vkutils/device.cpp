@@ -4,15 +4,27 @@
 #include <string_view>
 #include "Utilities/File.h"
 #include "util/sysinfo.hpp"
+#ifdef __APPLE__
+#include "util/vm.hpp"
+#include "util/asm.hpp"
+#endif
 #include "instance.h"
 #include "util/logs.hpp"
 #include "Emu/system_config.h"
+#include "Emu/RSX/VK/ZeroFG/VKZeroFG.h"
 #include <vulkan/vulkan_core.h>
 #ifdef __ANDROID__
 #include "Emu/RSX/VK/vk_android_loader.h"
 #endif
 #ifdef __APPLE__
 #include <vulkan/vulkan_beta.h>
+#endif
+#ifdef __APPLE__
+// Included directly: an undefined TARGET_OS_IPHONE would silently read as 0 below.
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <mach/mach.h>
+#endif
 #endif
 
 namespace vk
@@ -45,6 +57,7 @@ namespace vk
 		VkPhysicalDeviceMultiDrawFeaturesEXT multidraw_info{};
 		VkPhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex_info{};
 		VkPhysicalDeviceShaderDrawParametersFeatures shader_draw_parameters_info{};
+		VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa_info{};
 
 		// Core features
 		shader_support_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
@@ -65,6 +78,18 @@ namespace vk
 			fbo_loops_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT;
 			fbo_loops_info.pNext = features2.pNext;
 			features2.pNext      = &fbo_loops_info;
+		}
+
+		// MaliSX2 only (see optional_features_support.malisx2). Nothing else asks for this, so every
+		// other driver keeps the feature chain it had.
+		const bool is_malisx2 = props.vendorID == 0x13B5 &&
+			(std::string_view(driver_properties.driverInfo).find("malisx2") != umax ||
+			 std::string_view(driver_properties.driverInfo).find("libmali") != umax);
+		if (is_malisx2 && device_extensions.is_supported(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME))
+		{
+			roaa_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT;
+			roaa_info.pNext = features2.pNext;
+			features2.pNext = &roaa_info;
 		}
 
 		if (device_extensions.is_supported(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME))
@@ -190,6 +215,19 @@ namespace vk
 		optional_features_support.extended_device_fault = !!device_fault_info.deviceFault;
 		optional_features_support.extended_dynamic_state = !!extended_dynamic_state_info.extendedDynamicState;
 		optional_features_support.provoking_vertex_last = !!provoking_vertex_info.provokingVertexLast;
+
+		// Whether a render pass may mix first- and last-vertex pipelines. Where it may not, the first
+		// pipeline bound in a pass sets the mode for every draw in it (MaliSX2 0.6).
+		if (optional_features_support.provoking_vertex_last)
+		{
+			VkPhysicalDeviceProvokingVertexPropertiesEXT provoking_vertex_props{};
+			provoking_vertex_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT;
+			VkPhysicalDeviceProperties2 props2{};
+			props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+			props2.pNext = &provoking_vertex_props;
+			vkGetPhysicalDeviceProperties2(dev, &props2);
+			optional_features_support.provoking_vertex_per_pipeline = !!provoking_vertex_props.provokingVertexModePerPipeline;
+		}
 		optional_features_support.shader_draw_parameters = !!shader_draw_parameters_info.shaderDrawParameters;
 
 		// ARMSX3: Mali r44p1 faults on the attachment feedback loop path.
@@ -205,7 +243,20 @@ namespace vk
 		// builds take this path correctly, so blocking ARM outright would cost all of them
 		// for one bad blob. driver_properties is already populated here --
 		// get_physical_device_properties_0() runs before this function.
+		optional_features_support.malisx2 = is_malisx2;
+		optional_features_support.rasterization_order_color = is_malisx2 && !!roaa_info.rasterizationOrderColorAttachmentAccess;
+		// MaliSX2 skips the write-back of an attachment stored with STORE_OP_NONE and leaves the image as
+		// it was (malisx2 src/vk/mali_fb.c, att_store); passes that never write depth use it for depth.
+		optional_features_support.store_op_none = is_malisx2 && device_extensions.is_supported(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+		if (is_malisx2)
+		{
+			rsx_log.notice("MaliSX2 driver detected (%s); in-tile ordered reads %s.", driver_properties.driverInfo,
+				optional_features_support.rasterization_order_color ? "on" : "unavailable");
+		}
+
+		// MaliSX2 reports Arm's r44p1 identity but is a different driver: Arm's blob rules don't apply.
 		if (optional_features_support.framebuffer_loops &&
+			!is_malisx2 &&
 			props.vendorID == 0x13B5 &&
 			std::string_view(driver_properties.driverInfo).find("r44p1") != umax)
 		{
@@ -214,6 +265,20 @@ namespace vk
 		}
 
 		features = features2.features;
+
+		// MaliSX2 offers depthBounds by doing the test in the fragment shader (no Mali has one in
+		// hardware). A pipeline with the test loses early depth testing and primitive reordering, so
+		// overdraw gets shaded. Off on MaliSX2, as on any GPU without the test: RSX then skips it.
+		// ARMSX3_MALISX2_DEPTH_BOUNDS=1 in driver_env.txt keeps the driver's emulation.
+		if (is_malisx2 && features.depthBounds)
+		{
+			const char* keep = std::getenv("ARMSX3_MALISX2_DEPTH_BOUNDS");
+			if (!keep || keep[0] != '1')
+			{
+				features.depthBounds = VK_FALSE;
+				rsx_log.notice("MaliSX2: depth bounds test off (the driver emulates it in the fragment shader).");
+			}
+		}
 
 		descriptor_indexing_support.supported = true; // VK_API_VERSION_1_2
 #define SET_DESCRIPTOR_BITFLAG(field, bit) if (descriptor_indexing_info.field) descriptor_indexing_support.update_after_bind_mask |= (1ull << bit)
@@ -238,6 +303,7 @@ namespace vk
 		// true -- see the note there.
 		optional_features_support.external_memory_ahb      = device_extensions.is_supported(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) &&
 			device_extensions.is_supported(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+		optional_features_support.external_semaphore_fd    = device_extensions.is_supported(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
 		optional_features_support.vulkan_memory_model      = !!vk12_info.vulkanMemoryModel;
 		optional_features_support.null_descriptor          = !!robustness2_info.nullDescriptor;
 
@@ -251,6 +317,7 @@ namespace vk
 #endif
 #ifdef __APPLE__
 		optional_features_support.portability              = device_extensions.is_supported(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
+		optional_features_support.metal_objects            = device_extensions.is_supported(VK_EXT_METAL_OBJECTS_EXTENSION_NAME);
 #endif
 
 		optional_features_support.debug_utils              = instance_extensions.is_supported(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
@@ -334,7 +401,7 @@ namespace vk
 
 		VkPhysicalDeviceProperties2KHR properties2;
 		properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR;
-		properties2.pNext = nullptr;
+		properties2.pNext = &props12;
 
 		VkPhysicalDeviceDescriptorIndexingPropertiesEXT descriptor_indexing_props{};
 		VkPhysicalDeviceMultiDrawPropertiesEXT multidraw_props{};
@@ -352,6 +419,8 @@ namespace vk
 
 		vkGetPhysicalDeviceProperties2(dev, &properties2);
 		props = properties2.properties;
+
+		optional_features_support.shader_denorm_preserve_f32 = !!props12.shaderDenormPreserveFloat32;
 
 		if (descriptor_indexing_support)
 		{
@@ -481,8 +550,11 @@ namespace vk
 		const bool adreno_fp16_ok =
 			fp16_vendor == driver_vendor::TURNIP ||
 			(fp16_vendor == driver_vendor::ADRENO && props.driverVersion >= s_adreno_fp16_min_driver);
+		// MaliSX2 compiles with Mesa's Mali compiler, not Arm's, and advertises shaderFloat16 on
+		// every Mali it drives; games draw with it on several Malis (12-07). Arm's own driver keeps the fp32 path.
+		const bool malisx2_fp16_ok = optional_features_support.malisx2;
 
-		if (!adreno_fp16_ok && is_MOBILE(get_driver_vendor()) && shader_types_support.allow_float16)
+		if (!adreno_fp16_ok && !malisx2_fp16_ok && is_MOBILE(get_driver_vendor()) && shader_types_support.allow_float16)
 		{
 			// Adreno advertises shaderFloat16, but its shader compiler rejects the
 			// SPIR-V RPCS3 generates with native float16_t in it -- every game
@@ -497,6 +569,10 @@ namespace vk
 			// float16 with float32 costs some bandwidth and renders correctly.
 			rsx_log.warning("Mobile GPU: disabling native float16 shader types (driver shader compiler rejects them).");
 			shader_types_support.allow_float16 = false;
+		}
+		else if (malisx2_fp16_ok)
+		{
+			rsx_log.notice("MaliSX2: native float16 shader types %s.", shader_types_support.allow_float16 ? "enabled" : "not advertised");
 		}
 
 		// Not on the Qualcomm proprietary driver: using it leaks driver memory until the
@@ -794,6 +870,25 @@ namespace vk
 		}();
 
 		return std::min(device_local, android_budget);
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+		// MoltenVK reports the one shared pool as device-local, so budget half the process's jetsam limit instead.
+		static const u64 ios_budget = []() -> u64
+		{
+			constexpr u64 mb = 0x100000;
+			constexpr u64 floor_bytes = 1024 * mb;
+			constexpr u64 ceiling_bytes = 2560 * mb;
+
+			task_vm_info_data_t info{};
+			mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+			if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS)
+			{
+				return floor_bytes;
+			}
+
+			return std::clamp<u64>((info.phys_footprint + info.limit_bytes_remaining) / 2, floor_bytes, ceiling_bytes);
+		}();
+
+		return std::min(device_local, ios_budget);
 #else
 		return device_local;
 #endif
@@ -940,6 +1035,34 @@ namespace vk
 			requested_extensions.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
 			requested_extensions.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
 		}
+
+		// ZeroFG's handoff (ZeroFG/VKZeroFG.h): frames go to ZeroFG's own device as
+		// AHardwareBuffers with sync files, recorded with synchronization2. Asked for only while
+		// ZeroFG is switched on, and only as a whole set, so with ZeroFG off the device is exactly
+		// what it was.
+		{
+			const auto& support = pgpu->optional_features_support;
+			const bool handoff = VKZeroFG::WantsSourceHandoff() && support.external_memory_ahb &&
+				support.synchronization_2 && support.external_semaphore_fd;
+			if (handoff)
+			{
+				requested_extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+			}
+			VKZeroFG::NoteSourceHandoff(handoff);
+		}
+#endif
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+		// ZeroFG's handoff on MoltenVK: frames go to ZeroFG's own device as Metal textures, and its
+		// waits are Metal shared events on timelines (enabled below).
+		{
+			const auto& support = pgpu->optional_features_support;
+			const bool handoff = VKZeroFG::WantsSourceHandoff() && support.metal_objects && support.synchronization_2;
+			if (handoff)
+			{
+				requested_extensions.push_back(VK_EXT_METAL_OBJECTS_EXTENSION_NAME);
+			}
+			VKZeroFG::NoteSourceHandoff(handoff);
+		}
 #endif
 
 		if (pgpu->optional_features_support.external_memory_host)
@@ -966,6 +1089,16 @@ namespace vk
 		if (pgpu->optional_features_support.framebuffer_loops)
 		{
 			requested_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
+		}
+
+		if (pgpu->optional_features_support.rasterization_order_color)
+		{
+			requested_extensions.push_back(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME);
+		}
+
+		if (pgpu->optional_features_support.store_op_none)
+		{
+			requested_extensions.push_back(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
 		}
 
 		if (pgpu->optional_features_support.barycentric_coords)
@@ -1082,8 +1215,18 @@ namespace vk
 
 		if (!pgpu->features.depthBounds)
 		{
-			rsx_log.error("Your GPU does not support depth bounds testing. Graphics may not render correctly.");
+			if (!pgpu->optional_features_support.malisx2)
+				rsx_log.error("Your GPU does not support depth bounds testing. Graphics may not render correctly.");
 			enabled_features.depthBounds = VK_FALSE;
+		}
+
+		if (!pgpu->features.depthClamp)
+		{
+			// ARMSX3: Mali-G52 (Arm's driver r32p1) has no depth clamp. Asking for it anyway made
+			// vkCreateDevice fail, so no game could start there. Pipelines leave it off on such a
+			// device (VKPipelineCompiler), and geometry past the near or far plane is clipped instead.
+			rsx_log.error("Your GPU does not support depth clamping. Graphics may not render correctly.");
+			enabled_features.depthClamp = VK_FALSE;
 		}
 
 		if (!pgpu->features.largePoints)
@@ -1149,6 +1292,13 @@ namespace vk
 		{
 			vulkan12_features.vulkanMemoryModel = VK_TRUE;
 		}
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+		if (VKZeroFG::SourceHandoffEnabled())
+		{
+			vulkan12_features.timelineSemaphore = VK_TRUE;
+		}
+#endif
 
 		vulkan12_features.pNext = const_cast<void*>(device.pNext);
 		device.pNext = &vulkan12_features;
@@ -1247,6 +1397,15 @@ namespace vk
 			fbo_loop_features.attachmentFeedbackLoopLayout = VK_TRUE;
 			fbo_loop_features.pNext = const_cast<void*>(device.pNext);
 			device.pNext = &fbo_loop_features;
+		}
+
+		VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa_features{};
+		if (pgpu->optional_features_support.rasterization_order_color)
+		{
+			roaa_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT;
+			roaa_features.rasterizationOrderColorAttachmentAccess = VK_TRUE;
+			roaa_features.pNext = const_cast<void*>(device.pNext);
+			device.pNext = &roaa_features;
 		}
 
 		VkPhysicalDeviceSynchronization2FeaturesKHR synchronization2_info{};
@@ -1371,6 +1530,48 @@ namespace vk
 		// costs one cold run and is self-healing; letting it stop updating silently is
 		// the worse failure.
 		constexpr u64 k_pipeline_cache_size_limit = 128ull << 20;
+#ifdef __APPLE__
+		// The blobs get pages of their own, since libmalloc keeps a freed large block in phys_footprint.
+		struct page_buffer
+		{
+			u8* data = nullptr;
+			usz size = 0;
+
+			page_buffer() = default;
+			page_buffer(const page_buffer&) = delete;
+			page_buffer& operator=(const page_buffer&) = delete;
+
+			~page_buffer()
+			{
+				if (data)
+				{
+					utils::memory_release(data, size);
+				}
+			}
+
+			bool allocate(usz bytes)
+			{
+				size = utils::align(bytes, static_cast<usz>(utils::get_page_size()));
+				data = static_cast<u8*>(utils::memory_reserve(size));
+
+				if (!data)
+				{
+					size = 0;
+					return false;
+				}
+
+				if (!utils::try_memory_commit(data, size))
+				{
+					utils::memory_release(data, size);
+					data = nullptr;
+					size = 0;
+					return false;
+				}
+
+				return true;
+			}
+		};
+#endif
 	}
 
 	std::string render_device::get_pipeline_cache_path() const
@@ -1399,7 +1600,17 @@ namespace vk
 			return;
 		}
 
+#ifdef __APPLE__
+		// MoltenVK compiles every Metal library in the seed inside vkCreatePipelineCache, which held boot for minutes.
+		rsx_log.notice("vk: driver pipeline cache off on Apple.");
+		return;
+
+		page_buffer blob;
+		const u8* seed = nullptr;
+		usz seed_size = 0;
+#else
 		std::vector<u8> initial_data;
+#endif
 		const std::string path = get_pipeline_cache_path();
 
 		if (!path.empty())
@@ -1410,12 +1621,20 @@ namespace vk
 
 				if (file_size > sizeof(pipeline_cache_disk_header) && file_size <= k_pipeline_cache_size_limit)
 				{
+#ifdef __APPLE__
+					if (blob.allocate(file_size) && f.read(blob.data, file_size) == file_size)
+#else
 					std::vector<u8> blob(file_size);
 
 					if (f.read(blob.data(), file_size) == file_size)
+#endif
 					{
 						pipeline_cache_disk_header hdr{};
+#ifdef __APPLE__
+						std::memcpy(&hdr, blob.data, sizeof(hdr));
+#else
 						std::memcpy(&hdr, blob.data(), sizeof(hdr));
+#endif
 
 						const auto& props = pgpu->props;
 
@@ -1431,7 +1650,12 @@ namespace vk
 
 						if (header_ok)
 						{
+#ifdef __APPLE__
+							seed = blob.data + sizeof(pipeline_cache_disk_header);
+							seed_size = file_size - sizeof(pipeline_cache_disk_header);
+#else
 							initial_data.assign(blob.begin() + sizeof(pipeline_cache_disk_header), blob.end());
+#endif
 						}
 						else
 						{
@@ -1448,8 +1672,13 @@ namespace vk
 
 		VkPipelineCacheCreateInfo create_info{};
 		create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+#ifdef __APPLE__
+		create_info.initialDataSize = seed_size;
+		create_info.pInitialData = seed;
+#else
 		create_info.initialDataSize = initial_data.size();
 		create_info.pInitialData = initial_data.empty() ? nullptr : initial_data.data();
+#endif
 
 		VkPipelineCache cache = VK_NULL_HANDLE;
 		const VkResult res = vkCreatePipelineCache(dev, &create_info, nullptr, &cache);
@@ -1457,8 +1686,13 @@ namespace vk
 		if (res == VK_SUCCESS && cache != VK_NULL_HANDLE)
 		{
 			m_pipeline_cache = cache;
+#ifdef __APPLE__
+			m_pipeline_cache_saved_size = seed_size;
+			rsx_log.notice("vk: driver pipeline cache active (seeded with %zu bytes).", seed_size);
+#else
 			m_pipeline_cache_saved_size = initial_data.size();
 			rsx_log.notice("vk: driver pipeline cache active (seeded with %zu bytes).", initial_data.size());
+#endif
 		}
 		else
 		{
@@ -1467,13 +1701,31 @@ namespace vk
 		}
 	}
 
+#ifdef __APPLE__
+	void render_device::save_pipeline_cache(std::chrono::steady_clock::duration min_interval) const
+#else
 	void render_device::save_pipeline_cache() const
+#endif
 	{
 		if (m_pipeline_cache == VK_NULL_HANDLE)
 		{
 			return;
 		}
 
+#ifdef __APPLE__
+		// The RSX thread saves during play and teardown once more; the lock keeps two saves apart.
+		std::lock_guard lock(m_pipeline_cache_save_lock);
+
+		const auto now = std::chrono::steady_clock::now();
+
+		if (now - m_pipeline_cache_save_time < min_interval)
+		{
+			return;
+		}
+
+		m_pipeline_cache_save_time = now;
+
+#endif
 		const std::string path = get_pipeline_cache_path();
 
 		if (path.empty())
@@ -1481,6 +1733,9 @@ namespace vk
 			return;
 		}
 
+		// Called on the RSX thread (flush_pipeline_cache, on a pause request) and from destroy(),
+		// which only runs once the RSX thread has exited, so the two never overlap. Pipeline
+		// compiler threads may still add to the cache meanwhile; the driver synchronises that.
 		usz data_size = 0;
 
 		if (vkGetPipelineCacheData(dev, m_pipeline_cache, &data_size, nullptr) != VK_SUCCESS || !data_size)
@@ -1496,20 +1751,70 @@ namespace vk
 
 		if (data_size > k_pipeline_cache_size_limit)
 		{
+#ifdef __APPLE__
+			// Keep the file on disk: deleting it made the next boot compile every pipeline cold again.
+			static bool s_reported = false;
+
+			if (!s_reported)
+			{
+				s_reported = true;
+				rsx_log.notice("vk: pipeline cache grew past %llu bytes; keeping the one on disk and not saving more.", k_pipeline_cache_size_limit);
+			}
+#else
 			rsx_log.notice("vk: pipeline cache grew past %llu bytes; dropping it rather than letting it grow unbounded.", k_pipeline_cache_size_limit);
 			fs::remove_file(path);
+#endif
 			return;
 		}
 
-		std::vector<u8> blob(data_size);
+#ifdef __APPLE__
+		// A routine save writes only after a quarter more growth, at least 4 MiB, or 30 minutes.
+		if (min_interval >= std::chrono::seconds(60))
+		{
+			static std::chrono::steady_clock::time_point s_routine_write{};
 
-		if (vkGetPipelineCacheData(dev, m_pipeline_cache, &data_size, blob.data()) != VK_SUCCESS)
+			if (s_routine_write == std::chrono::steady_clock::time_point{})
+			{
+				s_routine_write = now;
+			}
+
+			const usz step = std::max<usz>(4ull << 20, m_pipeline_cache_saved_size / 4);
+
+			if (data_size < m_pipeline_cache_saved_size + step && now - s_routine_write < std::chrono::minutes(30))
+			{
+				return;
+			}
+
+			s_routine_write = now;
+		}
+
+		page_buffer blob;
+
+		if (!blob.allocate(data_size))
+		{
+			return;
+		}
+#else
+		std::vector<u8> blob(data_size);
+#endif
+
+		// The cache can grow between the two calls while compiler threads add pipelines. The driver
+		// then returns VK_INCOMPLETE with as many whole entries as fit, which is still valid initial
+		// data; the size check above makes the next save write the rest.
+#ifdef __APPLE__
+		if (const VkResult res = vkGetPipelineCacheData(dev, m_pipeline_cache, &data_size, blob.data);
+#else
+		if (const VkResult res = vkGetPipelineCacheData(dev, m_pipeline_cache, &data_size, blob.data());
+#endif
+			(res != VK_SUCCESS && res != VK_INCOMPLETE) || !data_size)
 		{
 			return;
 		}
 
+#ifndef __APPLE__
 		blob.resize(data_size);
 
+#endif
 		pipeline_cache_disk_header hdr{};
 		hdr.length = sizeof(pipeline_cache_disk_header);
 		hdr.version = k_pipeline_cache_disk_version;
@@ -1519,15 +1824,48 @@ namespace vk
 
 		fs::create_path(fs::get_cache_dir());
 
-		if (fs::file out{path, fs::rewrite})
+#ifdef __APPLE__
+		// A kill mid-write keeps the old file, since the temp is renamed over it only when complete.
+		fs::pending_file out(path);
+
+		if (out.file &&
+			out.file.write(&hdr, sizeof(hdr)) == sizeof(hdr) &&
+			(data_size == 0 || out.file.write(blob.data, data_size) == data_size) &&
+			out.commit())
 		{
-			if (out.write(&hdr, sizeof(hdr)) == sizeof(hdr) &&
-				(blob.empty() || out.write(blob.data(), blob.size()) == blob.size()))
+			m_pipeline_cache_saved_size = data_size;
+			rsx_log.notice("vk: wrote %zu bytes of driver pipeline cache.", data_size);
+		}
+#else
+		// Write a temporary file and rename it over the old one, so a process killed in the
+		// middle of the write leaves the previous cache intact instead of a truncated one. Synced
+		// before the rename, as fs::pending_file does, so the rename cannot reach the disk ahead
+		// of the data.
+		const std::string tmp_path = path + ".tmp";
+		bool written = false;
+
+		if (fs::file out{tmp_path, fs::rewrite})
+		{
+			written = out.write(&hdr, sizeof(hdr)) == sizeof(hdr) &&
+				(blob.empty() || out.write(blob.data(), blob.size()) == blob.size());
+
+			if (written)
 			{
-				m_pipeline_cache_saved_size = data_size;
-				rsx_log.notice("vk: wrote %zu bytes of driver pipeline cache.", data_size);
+				out.sync();
 			}
 		}
+
+		if (written && fs::rename(tmp_path, path, true))
+		{
+			m_pipeline_cache_saved_size = data_size;
+			rsx_log.notice("vk: wrote %zu bytes of driver pipeline cache.", data_size);
+		}
+		else
+		{
+			rsx_log.warning("vk: could not write the driver pipeline cache to '%s' (%s).", path, fs::g_tls_error);
+			fs::remove_file(tmp_path);
+		}
+#endif
 	}
 
 	void render_device::save_and_destroy_pipeline_cache()
@@ -1863,6 +2201,20 @@ namespace vk
 		result.d24_unorm_s8 = test_format_features(VK_FORMAT_D24_UNORM_S8_UINT, required_zbuffer_features, VK_FALSE);
 		result.d32_sfloat_s8 = test_format_features(VK_FORMAT_D32_SFLOAT_S8_UINT, required_zbuffer_features, VK_FALSE);
 
+#ifdef __APPLE__
+		// Logs whether the driver filters depth formats linearly, as the driver reports it.
+		{
+			VkFormatProperties d16, d24s8, d32, d32s8;
+			vkGetPhysicalDeviceFormatProperties(dev, VK_FORMAT_D16_UNORM, &d16);
+			vkGetPhysicalDeviceFormatProperties(dev, VK_FORMAT_D24_UNORM_S8_UINT, &d24s8);
+			vkGetPhysicalDeviceFormatProperties(dev, VK_FORMAT_D32_SFLOAT, &d32);
+			vkGetPhysicalDeviceFormatProperties(dev, VK_FORMAT_D32_SFLOAT_S8_UINT, &d32s8);
+			const auto lin = [](const VkFormatProperties& p) { return (p.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? 1 : 0; };
+			rsx_log.notice("vk: depth format linear filtering: D16_UNORM=%d D24_UNORM_S8_UINT=%d D32_SFLOAT=%d D32_SFLOAT_S8_UINT=%d (optimalTilingFeatures 0x%x 0x%x 0x%x 0x%x)",
+				lin(d16), lin(d24s8), lin(d32), lin(d32s8), d16.optimalTilingFeatures, d24s8.optimalTilingFeatures, d32.optimalTilingFeatures, d32s8.optimalTilingFeatures);
+		}
+
+#endif
 		// Hide d24_s8 if force high precision z buffer is enabled
 		if (g_cfg.video.force_high_precision_z_buffer && result.d32_sfloat_s8)
 		{

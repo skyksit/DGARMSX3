@@ -67,6 +67,15 @@ private:
 	const VKVertexProgram *m_vertex_prog = nullptr;
 	vk::glsl::program *m_program = nullptr;
 	vk::glsl::program *m_prev_program = nullptr;
+	bool m_last_program_interpreted = false;            // ARMSX3: the last draw that ran used the shader interpreter
+	// ARMSX3: vertex fetch specialization (vk_vspec.h), all unused while it is off
+	vk::glsl::program *m_generic_program = nullptr;     // Generic variant of a specialized m_program
+	std::array<u32, 16> m_bound_vtx_spec{};             // Specialization of m_program, all zero = generic
+	bool m_vspec_draw = false;                          // This draw uses a program built for specialization
+	bool m_draw_use_generic = false;                    // This draw's layout differs from m_bound_vtx_spec
+	u32 m_vin_native_mask = 0;                          // Locations this draw fetches through vertex input bindings
+	s32 m_vin_vertex_offset = 0;                        // Index rebase of this draw (vertexOffset)
+	VkDeviceSize m_vin_offsets[16]{};                   // Binding offsets of those locations in the attribute ring
 	vk::pipeline_props m_pipeline_properties;           // Decoded pipeline properties cached
 	u32 m_pipeline_properties_ctrl = 0;                 // Fragment program control bits that m_pipeline_properties was decoded with
 
@@ -127,6 +136,19 @@ private:
 	vk::command_buffer_chain<VK_MAX_ASYNC_CB_COUNT> m_primary_cb_list;
 	vk::command_buffer_chunk* m_current_command_buffer = nullptr;
 
+	// Early submit ("Early Submit Draw Threshold"), see on_local_task
+	u32 m_early_submit_threshold = 0;     // 0 = off, else >= 256
+	u32 m_draws_since_submit = 0;         // Draws recorded into the open primary command buffer
+	u32 m_early_submit_check_at = umax;   // Draw count at which to ask the GPU next; umax when off
+
+	// Fence poll completion markers ("Fence Poll Completion Markers"), see arm_completion_marker.
+	// One mapped u32 per primary command buffer, written by the GPU; null while the setting is off.
+	std::unique_ptr<vk::buffer> m_cb_done_markers;
+	u32* m_cb_done_marker_map = nullptr;
+	u32 m_cb_done_slots = 0;              // Slots handed out to command buffers so far
+	u32 m_cb_done_seq = 0;                // Last value written; every armed submission gets its own
+	void arm_completion_marker(vk::command_buffer_chunk* cmd);
+
 	std::unique_ptr<vk::buffer> m_host_object_data;
 	vk::framebuffer_holder* m_draw_fbo = nullptr;
 
@@ -144,6 +166,29 @@ private:
 	u64 m_last_heap_sync_time = 0;
 	u32 m_texbuffer_view_size = 0;
 
+#ifdef __APPLE__
+	// Draws skipped while an async pipeline was not ready, logged in flip(); 32 bytes is one instruction and its literal
+	u32 m_async_skipped_draws = 0;
+	u32 m_async_skipped_tiny = 0;
+	u32 m_async_skipped_first_write = 0;
+	static constexpr u32 tiny_fp_max_ucode_bytes = 32;
+
+	// A bound colour or depth surface has not been drawn to since it was created or re-formatted
+	bool bound_target_unwritten();
+
+	// Program loads that missed the cache this frame and how long the RSX thread spent in them, logged in flip()
+	u32 m_program_misses = 0;
+	u64 m_program_miss_us = 0;
+	u64 m_program_miss_max_us = 0;
+	u32 m_program_inline = 0;
+	u32 m_program_inline_tiny = 0;
+	u64 m_program_inline_us = 0;
+	u64 m_program_inline_max_us = 0;
+
+	// iOS kills the app before the GPU reports pressure, so the texture cache is held to its quota at frame end
+	void enforce_texture_cache_quota();
+
+#endif
 	vk::data_heap m_attrib_ring_info;                         // Vertex data
 	vk::data_heap m_fragment_constants_ring_info;             // Fragment program constants
 	vk::data_heap m_transform_constants_ring_info;            // Transform program constants
@@ -208,6 +253,18 @@ private:
 	// the generated frames of an image to be presented from.
 	bool m_framegen_pipelined = false;
 
+	// ZeroFG took this flip's frame (VKZeroFG::CaptureGameFrame ran); queue_swap_request publishes it
+	// once the frame's command buffer is submitted.
+	bool m_zerofg_captured = false;
+
+	// The swapchain rebuild now under way is the one that hands the window to ZeroFG (the images
+	// become offscreen ones), as opposed to a rebuild of it while ZeroFG holds the window.
+	bool m_zerofg_handoff_reinit = false;
+
+	// Main Surface Authority, once per flip: offers the window to ZeroFG, hands it over when ZeroFG
+	// asks, takes it back when ZeroFG fails or is switched off. May set swapchain_unavailable.
+	void zerofg_update_authority();
+
 	// Acquire/present semaphores for GENERATED frames.
 	//
 	// The real frame has had a pair of these all along (frame_context_t's
@@ -231,16 +288,50 @@ private:
 	vk::command_buffer_chunk* m_framegen_blit_cb[3] = {};
 	u32 m_framegen_blit_cb_count = 0;
 
+	// The real frame that frame generation has not presented yet, held until its generated frames are
+	// finished on the GPU (see queue_swap_request), and the generated frames held in front of it.
+	// Null / zero when nothing is held, which is every frame with frame generation off.
+	vk::frame_context_t* m_present_after_generated = nullptr;
+	u64 m_present_after_generated_ids[3] = {};
+
+	struct held_generated_present
+	{
+		VkSemaphore semaphore = VK_NULL_HANDLE;
+		u32 image = umax;
+	};
+
+	held_generated_present m_held_generated_presents[3] = {};
+	u32 m_held_generated_count = 0;
+	u64 m_present_after_generated_poll = 0;
+
+	// How the held frames went out: on a poll, or forced at the next flip and how long that waited.
+	u32 m_held_presents_polled = 0;
+	u32 m_held_presents_forced = 0;
+	u64 m_held_presents_forced_us = 0;
+	u64 m_held_presents_window = 0;
+
 	// How the real frame reached the screen, for generated frames captured at the game's
 	// resolution (vk::frame_gen::capture_game_frame): they are scaled into the same area with the
 	// same filter, then get the overlays drawn on them just as the real frame did.
 	areai m_framegen_present_area {};
+	// Where the real frame's overlays went: the present area, unless Vertical Stretch moved the
+	// picture out of the fitted rect the overlays keep.
+	areai m_framegen_overlay_area {};
 	VkFilter m_framegen_filter = VK_FILTER_LINEAR;
 
 	// Whether frame generation was on when the swapchain was built. The present mode depends on it
 	// (swapchain.cpp forces FIFO while it is on), so a change has to rebuild the swapchain, the same
 	// as a VSync change does.
 	bool m_swapchain_framegen = false;
+
+	// Whether ZeroFG was on when the swapchain was built. Its images carry TRANSFER_SRC only then
+	// (swapchain.cpp), and ZeroFG captures the composited frame from them: a swapchain built while it
+	// was off cannot be captured, so switching it on in game rebuilds the swapchain. Like the above.
+	bool m_swapchain_zerofg = false;
+
+	// Whether pre-rotation was allowed (not switched off in Fixes) when the swapchain was built.
+	// swapchain.cpp reads the setting there, so a change rebuilds it, as above.
+	bool m_swapchain_prerotation = true;
 
 	VkViewport m_viewport {};
 	VkRect2D m_scissor {};
@@ -259,6 +350,19 @@ private:
 	utils::address_range32 m_offloader_fault_range;
 	rsx::invalidation_cause m_offloader_fault_cause;
 
+#ifdef __APPLE__
+	// Deferred readbacks running on guest threads: whose cache, and the memory their sections cover
+	struct flush_in_flight
+	{
+		const void* cache;
+		utils::address_range32 range;
+	};
+
+	shared_mutex m_flushes_in_flight_mutex;
+	std::vector<flush_in_flight> m_flushes_in_flight;
+	atomic_t<u32> m_flushes_in_flight_done = 0;
+#endif
+
 	vk::draw_call_t m_current_draw {};
 
 	// The topology the draw actually wants, which stops being readable from m_pipeline_properties
@@ -270,7 +374,62 @@ private:
 	VkRenderPass m_cached_renderpass = VK_NULL_HANDLE;
 	std::vector<vk::image*> m_fbo_images;
 
+	// How clears were done, for a log line every 30 s. RSX thread only.
+	struct
+	{
+		u64 on_load = 0;       // Began their pass with LOAD_OP_CLEAR
+		u64 depth_on_load = 0; // ...and cleared depth that way
+		u64 in_place = 0;      // vkCmdClearAttachments, mostly inside a pass that was already open
+		u64 partial = 0;       // Covered part of the framebuffer, so in place too
+		u64 calls = 0;
+		u64 window_start = 0;
+	} m_clear_stats;
+
+	bool clear_on_load(const std::vector<VkClearAttachment>& clears, bool full_frame);
+#ifdef __APPLE__
+	// Stand-ins for write-masked MRT slots that alias an earlier slot's surface
+	std::unordered_map<u64, std::unique_ptr<vk::viewable_image>> m_mrt_alias_dummies;
+	vk::image* get_mrt_alias_dummy(vk::image* surface);
+#endif
+
 	std::unique_ptr<vk::image> m_overlay_recording_img;
+
+	// ZeroFG's overlay layer: while it takes the game's own image, RPCS3's overlays are drawn here
+	// instead, over black (top half) and over white (bottom half), window-sized planes, for device B
+	// to lay over every output (VKZeroFG::GameFrame::overlay).
+	std::unique_ptr<vk::image> m_zerofg_overlay_layer;
+#ifdef __APPLE__
+	// A recorded frame is copied into a free slot and handed to the recorder at a later flip, once the
+	// GPU has written the slot's number into its marker, so recording never waits for the GPU.
+	struct recording_readback_slot
+	{
+		std::unique_ptr<vk::buffer> buffer;
+		const u8* data = nullptr;
+		u32 seq = 0;
+		u32 width = 0;
+		u32 height = 0;
+		bool bgra = false;
+		u64 captured_us = 0;
+	};
+
+	std::array<recording_readback_slot, 3> m_recording_readback;
+	std::unique_ptr<vk::buffer> m_recording_readback_marker;
+	const u32* m_recording_readback_markers = nullptr;
+	u32 m_recording_readback_seq = 0;
+	recording_readback_slot* recording_readback_acquire(usz size);
+	void recording_readback_queue(recording_readback_slot& slot, u32 width, u32 height, bool bgra);
+	void recording_readback_drain();
+	void recording_readback_release(bool device_idle);
+#endif
+
+	// Pre-rotation (swapchain_WSI::init): with a turned swapchain, flip() assembles the frame in
+	// this upright image, exactly as it would in an unturned swapchain image, and turns it into the
+	// swapchain image as its last pass. Window-sized; null while the swapchain is not turned.
+	std::unique_ptr<vk::viewable_image> m_prerotation_frame;
+
+	// Vertical Stretch (flip()): the rows of the game's image still on screen once the stretched
+	// picture runs past the window's top or bottom. Null until a stretch needs it.
+	std::unique_ptr<vk::viewable_image> m_vertical_stretch_rows;
 
 	// ARMSX3 remote play (android/src/remote_play.cpp, Emu/RSX/remote_capture.h). Each captured frame is
 	// drawn on the GPU into a slot and marked done by a GPU-written sequence number; the app's video
@@ -379,13 +538,14 @@ private:
 	void queue_swap_request();
 	void frame_context_cleanup(vk::frame_context_t *ctx);
 	void advance_queued_frames();
-	void present(vk::frame_context_t *ctx);
-	vk::command_buffer_chunk* present_generated_frame(VkImage src);
+	void present(vk::frame_context_t *ctx, bool lock_queue = false);
+	vk::command_buffer_chunk* present_generated_frame(VkImage src, bool hold_present = false);
+	void present_after_generated(bool wait);
 	bool reinitialize_swapchain();
 
 	vk::viewable_image* get_present_source(vk::present_surface_info* info, const rsx::avconf& avconfig);
 
-	void begin_render_pass();
+	void begin_render_pass(bool writes_depth_stencil = true);
 	void close_render_pass();
 	VkRenderPass get_render_pass();
 	void invalidate_render_pass();
@@ -406,6 +566,12 @@ private:
 	void upload_transform_constants(const rsx::io_buffer& buffer);
 
 	rsx::flags32_t load_texture_env();
+	void log_selfread_signature(u32 index, const vk::image_view* view);
+	u32 m_selfread_log_mask = 0; // profiler: self-reads of the current draw still to be logged
+	u16 m_selfread_tex_mask = 0;      // fragment textures flagged as same-pixel self-reads this draw
+	u16 m_selfread_uploaded_mask = 0; // the flags in the texture parameters last uploaded
+	bool is_selfread_candidate(u32 index) const;
+	u8 get_draw_color_write_channels() const;
 	bool bind_texture_env();
 	bool bind_interpreter_texture_env();
 
@@ -492,4 +658,5 @@ protected:
 	void on_invalidate_memory_range(rsx::context* ctx, const utils::address_range32 &range, rsx::invalidation_cause cause) override;
 	void on_unmap_memory_range(const utils::address_range32& range) override;
 	void on_semaphore_acquire_wait() override;
+	void on_fifo_idle() override;
 };

@@ -3,6 +3,7 @@
 #include "nv47_sync.hpp"
 
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/RSXParkedJump.h"
 #include "Emu/RSX/rsx_profiler.h"
 #include "util/sysinfo.hpp"
 
@@ -23,6 +24,9 @@ namespace rsx
 		// no timeout length would ever have helped.
 		static atomic_t<u32> g_stuck_sema_addr{0};
 		static atomic_t<u32> g_stuck_sema_count{0};
+#if defined(__APPLE__) || defined(__ANDROID__)
+		static atomic_t<u32> g_stuck_sema_logged{0};
+#endif
 
 		void set_reference(context* ctx, u32 /*reg*/, u32 arg)
 		{
@@ -85,6 +89,16 @@ namespace rsx
 				rsx_log.warning("NV406E semaphore acquire is using an unaligned semaphore; using unmonitored waits. (address=0x%x)", addr);
 			}
 
+			// The command after this acquire, where PUT points until the guest moves it. The
+			// hardware's command fetcher runs ahead of the puller waiting here: it takes a JUMP there
+			// as soon as PUT moves past, and the guest may write over the JUMP from then on. So this
+			// wait notes a JUMP there while PUT points at it, and takes it once PUT moves past
+			// (RSXParkedJump.h). Only when the acquire ends its packet, so that a command is next.
+			const u32 next_cmd = RSX(ctx)->fifo_ctrl->get_pos() + 4;
+			bool fetcher_pending = !RSX(ctx)->fifo_ctrl->get_remaining_args_count();
+			be_t<u32> put_seen{};
+			u32 early_jump = 0;
+
 #if defined(ARCH_ARM64)
 			u64 spin_budget = 0;
 			// Whether wait_for_event() below has a bounded wake on this kernel.
@@ -104,6 +118,13 @@ namespace rsx
 
 				if (RSX(ctx)->test_stopped())
 				{
+					// The acquire runs again when a savestate is loaded. If it took its JUMP, the FIFO
+					// goes back on it, unless the guest has written over it since: then it ends here.
+					if (early_jump && !rsx::parked_jump::undo_early(RSX(ctx), next_cmd - 4, arg, early_jump))
+					{
+						break;
+					}
+
 					RSX(ctx)->state += cpu_flag::again;
 					return;
 				}
@@ -112,6 +133,25 @@ namespace rsx
 				{
 					// lv2 waits for the context to be freed, which only happens once this method returns
 					break;
+				}
+
+				if (fetcher_pending)
+				{
+					put_seen = RSX(ctx)->ctrl->put.load();
+
+					if ((static_cast<u32>(put_seen) & ~3u) == next_cmd)
+					{
+						// Noted on every pass while PUT points at it, never after PUT moves: by then the
+						// guest may have written over it
+						if (const u32 at = RSX(ctx)->fifo_ctrl->translate_address(next_cmd); at != umax)
+						{
+							rsx::parked_jump::note(next_cmd, vm::read32(at), rsx::parked_jump::source::semaphore);
+						}
+					}
+					else if (rsx::parked_jump::take_early(RSX(ctx), next_cmd, early_jump) != rsx::parked_jump::early::later)
+					{
+						fetcher_pending = false;
+					}
 				}
 
 				if (const auto tdr = static_cast<u64>(g_cfg.video.driver_recovery_timeout))
@@ -193,6 +233,11 @@ namespace rsx
 
 				RSX_PROF_SCOPE(idle_sema);
 
+#ifdef __APPLE__
+				// A WFE park counts as running, so sleep and let the loop top re-read the semaphore
+				std::this_thread::sleep_for(std::chrono::microseconds(50));
+				continue;
+#endif
 #if defined(ARCH_ARM64)
 				// The armed one-shot wait below does not park on every core: on Oryon
 				// (Snapdragon 8 Elite class) WFE returns immediately while the exclusive
@@ -238,7 +283,24 @@ namespace rsx
 				// parks, and returns immediately on cores where it does not
 				// (measured on Oryon), where the paced wait above sets the loop's
 				// cadence instead.
-				utils::spin_on_cacheline_once(atomic_sema, observed, 100);
+				if (fetcher_pending)
+				{
+					// Until PUT moves past the command after this acquire, PUT's line: the move is
+					// seen at once, and the JUMP taken before the guest can reuse its buffer. A
+					// write to the semaphore meanwhile waits for the next wake, which costs nothing,
+					// as nothing after the acquire can run before PUT moves on.
+					utils::spin_on_cacheline_once(RSX(ctx)->ctrl->put, put_seen, 100);
+				}
+				else
+				{
+					utils::spin_on_cacheline_once(atomic_sema, observed, 100);
+				}
+			}
+
+			if (early_jump)
+			{
+				// The run loop carries on at the JUMP's target
+				rsx::parked_jump::finish_early(RSX(ctx), early_jump);
 			}
 
 			RSX(ctx)->fifo_wake_delay();
@@ -282,6 +344,10 @@ namespace rsx
 			}
 
 			if (const u32 stuck = g_stuck_sema_addr; stuck && addr == stuck)
+#if defined(__APPLE__) || defined(__ANDROID__)
+			// Once per timeout: the guest writes this label every frame, about 10 lines a second.
+			if (const u32 n = g_stuck_sema_count; g_stuck_sema_logged.exchange(n) != n)
+#endif
 			{
 				// The RSX is writing, from its own FIFO, the very label an acquire gave up waiting for.
 				// That makes the handshake self-referential: the command that would satisfy the wait

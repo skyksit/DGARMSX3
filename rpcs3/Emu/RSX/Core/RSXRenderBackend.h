@@ -45,6 +45,9 @@ namespace rsx
 		bool supports_programmable_blending;     // Can handle programmable blending requests
 		bool supports_extended_depth_range;      // Depth values above 1 can be stored and tested. Float depth targets are emulated otherwise.
 		bool supports_framebufferless_rendering; // Can rasterize without any attachments bound (e.g for occlusion queries)
+#ifdef __APPLE__
+		bool requires_copy_for_feedback_reads;   // Sampling a bound render target in place is not coherent on tile-based hosts
+#endif
 	};
 
 	enum class device_status
@@ -134,6 +137,10 @@ namespace rsx
 		// Sync
 		virtual bool release_GCM_label(u32 /*type*/, u32 /*address*/, u32 /*value*/) { return false; }
 		virtual void on_semaphore_acquire_wait() {}
+
+		// The FIFO is still empty and the RSX thread is about to park. Runs on every idle pass, so it
+		// must cost nothing when the backend has nothing waiting on the GPU.
+		virtual void on_fifo_idle() {}
 
 		// Host part of a sync hint. The core forwards the hint to ZCULL first.
 		virtual void on_sync_hint(FIFO::interrupt_hint /*hint*/, reports::sync_hint_payload_t /*payload*/) {}

@@ -13,6 +13,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,8 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -77,6 +80,9 @@ import com.armsx2.ui.settings.controllerFocusable
 @Composable
 fun ArmsBackdrop(
     backgroundLayer: (@Composable BoxScope.() -> Unit)? = null,
+    // Lays out as if the phone's keyboard were down: XMB mode's keyboard floats over the XMB,
+    // which keeps its size behind it.
+    ignoreIme: Boolean = false,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -106,7 +112,8 @@ fun ArmsBackdrop(
                 modifier = Modifier
                     .fillMaxSize()
                     .windowInsetsPadding(
-                        WindowInsets.safeDrawing.only(safeSides),
+                        (if (ignoreIme) WindowInsets.systemBars.union(WindowInsets.displayCutout) else WindowInsets.safeDrawing)
+                            .only(safeSides),
                     ),
                 content = content,
             )
@@ -363,6 +370,8 @@ fun SearchField(
     modifier: Modifier = Modifier,
     placeholder: String = "",
     selected: Boolean = false,
+    // Shown as a ✕ while there is a search, to end it in one tap.
+    onClear: (() -> Unit)? = null,
 ) {
     Surface(
         onClick = onClick,
@@ -384,7 +393,21 @@ fun SearchField(
                 fontSize = 16.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
+            if (onClear != null && value.isNotEmpty()) {
+                val clearLabel = com.armsx2.i18n.str("games.search.clear")
+                Box(
+                    Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onClear)
+                        .semantics { contentDescription = clearLabel },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("✕", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
         }
     }
 }

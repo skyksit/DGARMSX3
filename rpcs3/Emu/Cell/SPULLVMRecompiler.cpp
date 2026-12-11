@@ -2,6 +2,10 @@
 #include <charconv>
 #include "SPURecompiler.h"
 
+// On Android the persistent SPU object cache is keyed on this file as the compiler sees it, along
+// with the other code that decides what SPU machine code comes out (android/spu_codegen_identity.py).
+// Code elsewhere that this starts running or copying while it compiles goes in that script's lists.
+
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/IdManager.h"
@@ -18,12 +22,16 @@ bool spu_is_killzone3(); // SPUThread.cpp
 #include "SPUThread.h"
 #include "SPUAnalyser.h"
 #include "SPUInterpreter.h"
+#include "SPUNativePrograms.h"
 #include <algorithm>
 #include <thread>
 
 #include "util/v128.hpp"
 #include "util/simd.hpp"
 #include "util/sysinfo.hpp"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 const extern spu_decoder<spu_itype> g_spu_itype;
 const extern spu_decoder<spu_iname> g_spu_iname;
@@ -79,6 +87,21 @@ namespace vm
 namespace
 {
 	thread_local spu_llvm_compile_context* g_spu_llvm_compile_context = nullptr;
+
+	// Calculate the expected SHA state with the same instruction emitted by the JIT
+	// Keep native SHA code in a feature-targeted function for baseline ARM builds
+#if defined(__clang__)
+	__attribute__((target("sha3")))
+#elif defined(__GNUC__)
+	__attribute__((target("+sha3")))
+#endif
+	void update_sha512_checksum(u32* state, const u32* input0, const u32* input1)
+	{
+		const auto old = vreinterpretq_u64_u32(vld1q_u32(state));
+		const auto x = vreinterpretq_u64_u32(vld1q_u32(input0));
+		const auto y = vreinterpretq_u64_u32(vld1q_u32(input1));
+		vst1q_u32(state, vreinterpretq_u32_u64(vsha512su1q_u64(old, x, y)));
+	}
 }
 
 void spu_llvm_set_compile_context(spu_llvm_compile_context* context) noexcept
@@ -236,6 +259,13 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 	// Module name
 	std::string m_hash;
 
+	// ARMSX3: the program being compiled runs a native version when it can (SPUNativePrograms.h)
+	bool m_hooked = false;
+
+#ifdef __APPLE__
+	std::vector<std::pair<u32, u32>> m_poll_park_sites;
+
+#endif
 	// Patchpoint unique id
 	u32 m_pp_id = 0;
 
@@ -622,7 +652,7 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 				// Tail call to the real function
 				call_function(pfinfo->fn, true);
 
-				if (!result->getTerminator())
+				if (!llvm_has_terminator(result))
 					ret_function();
 			}
 			else
@@ -1381,7 +1411,6 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 		const auto _repeat_lock_fail = llvm::BasicBlock::Create(m_context, "__putllc16_lock_fail", m_function);
 		const auto _success = llvm::BasicBlock::Create(m_context, "__putllc16_success", m_function);
 		const auto _inc_res = llvm::BasicBlock::Create(m_context, "__putllc16_inc_resv", m_function);
-		const auto _inc_res_unlocked = llvm::BasicBlock::Create(m_context, "__putllc16_inc_resv_unlocked", m_function);
 		const auto _success_and_unlock = llvm::BasicBlock::Create(m_context, "__putllc16_succ_unlock", m_function);
 		const auto _fail = llvm::BasicBlock::Create(m_context, "__putllc16_fail", m_function);
 		const auto _fail_and_unlock = llvm::BasicBlock::Create(m_context, "__putllc16_unlock", m_function);
@@ -1469,12 +1498,30 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 					return false;
 				}
 
+				// The line's version this commit replaces: the key its waiters sleep on (see below).
+				u64 replaced_time = 0;
+
 				{
 					rsx::reservation_lock rsx_lock(raddr, 128);
 
 					// Touch memory
 					utils::trigger_write_page_fault(vm::base(dest ^ (4096 / 2)));
 
+#ifdef __APPLE__
+					// Fail if the line changed after the GETLLAR, as the inline path does.
+					const u64 expected_rtime = _spu->rtime;
+
+					auto [old_res, ok] = res.fetch_op([&](u64& rval)
+					{
+						if (rval != expected_rtime)
+						{
+							return false;
+						}
+
+						rval |= 127;
+						return true;
+					});
+#else
 					auto [old_res, ok] = res.fetch_op([&](u64& rval)
 					{
 						if (rval % 128)
@@ -1485,6 +1532,7 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 						rval |= 127;
 						return true;
 					});
+#endif
 
 					if (!ok)
 					{
@@ -1498,6 +1546,7 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 					}
 
 					// Success
+					replaced_time = old_res;
 					res.release(old_res + 128);
 				}
 
@@ -1506,7 +1555,9 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 
 				if (notify)
 				{
-					res.notify_all();
+					// Same wake as do_putllc's: waiters park on vm::reservation_notifier(line, version)'s
+					// wait_flag. res.notify_all() woke waiters on the counter word, and there are none.
+					vm::reservation_notifier_notify(raddr & -128, replaced_time);
 				}
 
 				return true;
@@ -1548,7 +1599,11 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 		// Touch memory (on the opposite side of the page)
 		m_ir->CreateAtomicRMW(llvm::AtomicRMWInst::Or, _ptr(m_memptr, m_ir->CreateXor(_eal, 4096 / 2)), m_ir->getInt8(0), llvm::MaybeAlign{16}, llvm::AtomicOrdering::SequentiallyConsistent);
 
+#ifdef __APPLE__
+		const auto rptr = _ptr(m_ir->CreateLoad(get_type<u8*>(), spu_ptr(&spu_thread::reserv_base_addr)), vm::reservation_slot_offset(eal_val).eval(m_ir));
+#else
 		const auto rptr = _ptr(m_ir->CreateLoad(get_type<u8*>(), spu_ptr(&spu_thread::reserv_base_addr)), ((eal_val & 0xff80) >> 1).eval(m_ir));
+#endif
 		const auto rtime = m_ir->CreateLoad(get_type<u64>(), spu_ptr(&spu_thread::rtime));
 
 		m_ir->CreateBr(_repeat_lock);
@@ -1590,7 +1645,17 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 
 			m_ir->CreateCondBr(compare_data_change_res, notify_block, notify_next);
 			m_ir->SetInsertPoint(notify_block);
-			call("atomic_wait_engine::notify_all", static_cast<void(*)(const void*)>(atomic_wait_engine::notify_all), rptr);
+
+			// Wake the SPUs and PPUs waiting on this line. They park on the wait_flag of
+			// vm::reservation_notifier(line, version), keyed by the version they observed, which is
+			// rval: the counter this commit replaced (stored above as rval + 128). do_putllc notifies
+			// the same key. This used to notify the counter word itself (rptr), on which nothing
+			// waits, so a PUTLLC16 commit woke no one and every waiter sat out its 50-200 us timeout.
+			call("spu_putllc16_notify", +[](u32 eal, u64 replaced_time)
+			{
+				vm::reservation_notifier_notify(eal & -128, replaced_time);
+			}, _eal, rval);
+
 			m_ir->CreateBr(notify_next);
 			m_ir->SetInsertPoint(notify_next);
 		}
@@ -1599,7 +1664,11 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 
 		// Perform unlocked vm::reservation_update if no physical memory changes needed
 		m_ir->SetInsertPoint(_inc_res);
+#ifdef __APPLE__
+		const auto rptr2 = _ptr(m_ir->CreateLoad(get_type<u8*>(), spu_ptr(&spu_thread::reserv_base_addr)), vm::reservation_slot_offset(eal_val).eval(m_ir));
+#else
 		const auto rptr2 = _ptr(m_ir->CreateLoad(get_type<u8*>(), spu_ptr(&spu_thread::reserv_base_addr)), ((eal_val & 0xff80) >> 1).eval(m_ir));
+#endif
 
 		llvm::Value* old_val{};
 
@@ -1609,6 +1678,10 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 		}
 		else
 		{
+			// ARMSX3: made here, where it is used. Made with the others above, it stayed in every
+			// function with this pattern as an empty block, as the branch is never taken, and LLVM 23's
+			// post-dominator tree crashes on an empty block (Sonic the Hedgehog's first SPU build).
+			const auto _inc_res_unlocked = llvm::BasicBlock::Create(m_context, "__putllc16_inc_resv_unlocked", m_function);
 			old_val = m_ir->CreateAlignedLoad(get_type<u64>(), rptr2, llvm::MaybeAlign{8});
 			m_ir->CreateCondBr(m_ir->CreateIsNotNull(m_ir->CreateAnd(old_val, 0x7f)), _success, _inc_res_unlocked);
 			m_ir->SetInsertPoint(_inc_res_unlocked);
@@ -1709,7 +1782,11 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 		value_t<u32> eal_val;
 		eal_val.value = _eal;
 
+#ifdef __APPLE__
+		const auto rptr = _ptr(m_ir->CreateLoad(get_type<u8*>(), spu_ptr(&spu_thread::reserv_base_addr)), vm::reservation_slot_offset(eal_val).eval(m_ir));
+#else
 		const auto rptr = _ptr(m_ir->CreateLoad(get_type<u8*>(), spu_ptr(&spu_thread::reserv_base_addr)), ((eal_val & 0xff80) >> 1).eval(m_ir));
+#endif
 		const auto rval = m_ir->CreateLoad(get_type<u64>(), spu_ptr(&spu_thread::rtime));
 		m_ir->CreateCondBr(
 			m_ir->CreateExtractValue(m_ir->CreateAtomicCmpXchg(rptr, rval, m_ir->CreateAdd(rval, m_ir->getInt64(128)), llvm::MaybeAlign{16}, llvm::AtomicOrdering::SequentiallyConsistent, llvm::AtomicOrdering::SequentiallyConsistent), 1)
@@ -1746,6 +1823,43 @@ public:
 			m_spurt = &g_fxo->get<spu_runtime>();
 			cpu_translator::initialize(m_jit.get_context(), m_jit.get_engine());
 
+#ifdef __APPLE__
+			// SPU Poll Park Sites: "<hex pc>:<hex word>" entries separated by commas; a bad entry is logged and skipped
+			const std::string park_text = g_cfg.core.spu_poll_park_sites.to_string();
+
+			for (usz pos = 0; pos < park_text.size();)
+			{
+				const usz comma = std::min(park_text.find(',', pos), park_text.size());
+				const std::string_view entry = std::string_view{park_text}.substr(pos, comma - pos);
+				pos = comma + 1;
+
+				const usz colon = entry.find(':');
+				u32 pc = 0, word = 0;
+				const auto whole_hex = [](std::string_view field, u32& out)
+				{
+					const auto [ptr, ec] = std::from_chars(field.data(), field.data() + field.size(), out, 16);
+					return !field.empty() && ec == std::errc() && ptr == field.data() + field.size();
+				};
+
+				if (colon == umax || !whole_hex(entry.substr(0, colon), pc) || !whole_hex(entry.substr(colon + 1), word) ||
+					pc >= SPU_LS_SIZE || pc % 4)
+				{
+					spu_log.error("SPU Poll Park Sites: could not read '%s', expected <hex LS pc>:<hex instruction word>", entry);
+					continue;
+				}
+
+				m_poll_park_sites.emplace_back(pc, word);
+			}
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+			m_jit.set_obj_cache_stats(&m_spurt->obj_cache_stats);
+#endif
+
+#endif
+#if defined(__ANDROID__) && defined(ARCH_ARM64)
+			// Cached objects are counted and checked, and a module that still bakes a host
+			// address runs but is never written (JITLLVM.cpp, module_bakes_host_address).
+			m_jit.set_obj_cache_stats(&m_spurt->obj_cache_stats);
+#endif
 			const auto md_name = llvm::MDString::get(m_context, "branch_weights");
 			const auto md_low = llvm::ValueAsMetadata::get(llvm::ConstantInt::get(GetType<u32>(), 1));
 			const auto md_high = llvm::ValueAsMetadata::get(llvm::ConstantInt::get(GetType<u32>(), 999));
@@ -1939,6 +2053,17 @@ public:
 			// after the XER fix). Bump this letter whenever ARM64 SPU codegen changes semantics.
 			fmt::append(m_hash, "__spu-a-0x%05x-%s", func.entry_point, fmt::base57(output));
 
+#if (defined(__ANDROID__) || defined(__APPLE__)) && defined(ARCH_ARM64)
+			// The name is also the persistent object cache's only key per function, and the code
+			// emitted for it depends on where the function's code starts as well (compile() begins
+			// at m_pos = lower_bound). The same bytes and entry with a different start would share
+			// one cached object, so a start other than the entry is part of the name.
+			if (func.lower_bound != func.entry_point)
+			{
+				fmt::append(m_hash, "-lb%05x", func.lower_bound);
+			}
+#endif
+
 #ifdef ARCH_ARM64
 			// The ARM64 retry recompiles the SAME guest function with different codegen -- it
 			// drops tbl2, then fma, to get past the register scavenger. Those attempts produce
@@ -1965,6 +2090,16 @@ public:
 			m_hash_start = hash_start;
 		}
 
+		// A listed program (SPUNativePrograms.h) calls entry() there once its entry check passes. It gets a
+		// name of its own: the persistent object cache is keyed by name and must never hand back an object
+		// built without the hook.
+		m_hooked = spu_native::is_hooked(m_hash.c_str());
+
+		if (m_hooked)
+		{
+			m_hash += "-hooked";
+		}
+
 #ifdef ARCH_ARM64
 		m_use_tbl2 = !g_spu_llvm_compile_context || g_spu_llvm_compile_context->use_tbl2;
 
@@ -1983,7 +2118,12 @@ public:
 		}
 #endif
 
+#ifdef __APPLE__
+		// One notice per compiled function, cache hits included, floods the log
+		spu_log.trace("Building function 0x%x... (size %u, %s)", func.entry_point, func.data.size(), m_hash);
+#else
 		spu_log.notice("Building function 0x%x... (size %u, %s)", func.entry_point, func.data.size(), m_hash);
+#endif
 
 		// Say so on screen when SPU code compiles during play. That happens on the SPU thread that
 		// needs the code; the boot-time precompile runs on worker threads under its own progress
@@ -2194,351 +2334,481 @@ public:
 			if ((end - starta) >= 192 && !g_cfg.core.precise_spu_verification)
 			{
 #ifdef ARCH_ARM64
-				// Loop if there is at least 288 bytes of data to checksum on ARM.
-				// Each ARM checksum block consumes 6 NEON vectors: 2 direct adds and 2 paired adds.
-				// (It was 2 UABD accumulates until those were found to collide -- |a-b| is not
-				// injective, so adding the same constant to both words left the sum unchanged and
-				// similar job binaries hashed alike. See update_checksum.)
-				constexpr u32 checksum_block_size = 96;
+				// Each 96-byte step consumes six 16-byte NEON vectors and maintains four states:
+				// ADD, EOR3, ADD and SHA512SU1 use ADD for all states without SHA3/SHA512
+				// EOR3 and SHA512SU1 can both consume 2 loads per instr
+				const bool use_crypto = utils::has_sha512() && utils::has_sha3();
+				constexpr u32 lanes = 4;
+				constexpr u32 states = 4;
+				constexpr u32 inputs = 6;
+				constexpr u32 loop_blocks = 3;
+				constexpr u32 counter_bytes = 96;
 #else
-				// Loop if there is atleast (16 * stride) bytes of data to checksum to save some instruction cache
-				constexpr u32 checksum_block_size = 64;
+				// Each step consumes four 512-bit vectors, split between two XOR states
+				// A pair containing a protected instruction uses ADD instead
+				constexpr u32 lanes = 16;
+				constexpr u32 states = 2;
+				constexpr u32 inputs = 4;
+				constexpr u32 loop_blocks = 4;
+				constexpr u32 counter_bytes = 64;
 #endif
-				constexpr u32 checksum_loop_vectors = 16;
-				const u32 checksum_vectors_per_block = checksum_block_size / stride;
-				const u32 checksum_loop_blocks = (checksum_loop_vectors + checksum_vectors_per_block - 1) / checksum_vectors_per_block;
-				const u32 checksum_loop_size = checksum_block_size * checksum_loop_blocks;
-				const u32 checksum_loop_end = starta + ((end - starta) / checksum_loop_size) * checksum_loop_size;
+				const u32 width = lanes * 4;
+				const u32 block_bytes = inputs * width;
 
-				bool use_checksum_loop = (checksum_loop_end - starta) >= checksum_loop_size * 2;
+				// Roll three ARM steps (288 bytes) or four x86 steps (1024 bytes)
+				// into one loop body to limit instruction-cache use for large blocks
+				const u32 loop_bytes = block_bytes * loop_blocks;
+				const u32 loop_end = starta + (end - starta) / loop_bytes * loop_bytes;
+				const auto type = FixedVectorType::get(m_ir->getInt32Ty(), lanes);
+				const auto zero = ConstantAggregateZero::get(type);
 
-				for (u32 j = starta; use_checksum_loop && j < checksum_loop_end; j += 4)
+				std::array<llvm::Value*, states> accumulators;
+				accumulators.fill(zero);
+
+				using words_t = std::array<std::array<u32, 16>, inputs>;
+				std::array<std::array<u32, 16>, states> expected{};
+
+				// We are operating under the assumption that addition based "checksumming"
+				// is only required in retail games when dealing with relative branch operations
+				// so use a cursed combination of xorsum/checksum/sha operations in loop
+				// lanes that feature relative branch operations. Nuke me if this doesn't work!
+				const auto protected_word = [](u32 word)
 				{
-					if (!func.data[(j - start) / 4])
+					switch (g_spu_itype.decode(std::bit_cast<be_t<u32>>(word)))
 					{
-						use_checksum_loop = false;
-						break;
-					}
-				}
-
-#ifndef ARCH_ARM64
-				if (use_checksum_loop)
-				{
-					const auto acc_init = ConstantAggregateZero::get(get_type<u32[16]>());
-					const auto loop_block = BasicBlock::Create(m_context, "spu_checksum_loop", m_function);
-					const auto loop_next = BasicBlock::Create(m_context, "spu_checksum_next", m_function);
-					const auto loop_preheader = m_ir->GetInsertBlock();
-					m_ir->CreateBr(loop_block);
-
-					m_ir->SetInsertPoint(loop_block);
-					const auto offset = m_ir->CreatePHI(get_type<u32>(), 2);
-					const auto acc0_phi = m_ir->CreatePHI(get_type<u32[16]>(), 2);
-					const auto acc1_phi = m_ir->CreatePHI(get_type<u32[16]>(), 2);
-
-					offset->addIncoming(m_ir->getInt32(0), loop_preheader);
-					acc0_phi->addIncoming(acc_init, loop_preheader);
-					acc1_phi->addIncoming(acc_init, loop_preheader);
-
-					const auto offset64 = m_ir->CreateZExt(offset, get_type<u64>());
-					llvm::Value* next_acc0 = acc0_phi;
-					llvm::Value* next_acc1 = acc1_phi;
-
-					for (u32 block = 0; block < checksum_loop_blocks; block++)
-					{
-						const auto vls = m_ir->CreateAlignedLoad(get_type<u32[16]>(), _ptr(data_addr, m_ir->CreateAdd(offset64, m_ir->getInt64(block * checksum_block_size))), llvm::MaybeAlign{4});
-
-						if (block & 1)
-						{
-							next_acc1 = m_ir->CreateAdd(next_acc1, vls);
-						}
-						else
-						{
-							next_acc0 = m_ir->CreateAdd(next_acc0, vls);
-						}
-					}
-
-					const auto next_offset = m_ir->CreateAdd(offset, m_ir->getInt32(checksum_loop_size));
-					const auto loop_again = m_ir->CreateICmpULT(next_offset, m_ir->getInt32(checksum_loop_end - starta));
-					m_ir->CreateCondBr(loop_again, loop_block, loop_next);
-
-					offset->addIncoming(next_offset, loop_block);
-					acc0_phi->addIncoming(next_acc0, loop_block);
-					acc1_phi->addIncoming(next_acc1, loop_block);
-					acc0 = next_acc0;
-					acc1 = next_acc1;
-
-					check_iterations += (checksum_loop_end - starta) / checksum_block_size;
-
-					m_ir->SetInsertPoint(loop_next);
-				}
-
-				for (u32 j = use_checksum_loop ? checksum_loop_end : starta; j < end; j += checksum_block_size)
-				{
-					int indices[16];
-					bool holes = false;
-					bool data = false;
-
-					for (u32 i = 0; i < 16; i++)
-					{
-						const u32 k = j + i * 4;
-
-						if (k < start || k >= end || !func.data[(k - start) / 4])
-						{
-							indices[i] = 16;
-							holes      = true;
-						}
-						else
-						{
-							indices[i] = i;
-							data       = true;
-						}
-					}
-
-					if (!data)
-					{
-						// Skip full-sized holes
-						continue;
-					}
-
-					llvm::Value* vls = nullptr;
-
-					// Load unaligned code block from LS
-					vls = m_ir->CreateAlignedLoad(get_type<u32[16]>(), _ptr(data_addr, j - starta), llvm::MaybeAlign{4});
-
-					// Mask if necessary
-					if (holes)
-					{
-						vls = m_ir->CreateShuffleVector(vls, ConstantAggregateZero::get(vls->getType()), llvm::ArrayRef(indices, 16));
-					}
-
-					// Interleave accumulators for more performance
-					if (toggle)
-					{
-						acc0 = acc0 ? m_ir->CreateAdd(acc0, vls) : vls;
-					}
-					else
-					{
-						acc1 = acc1 ? m_ir->CreateAdd(acc1, vls) : vls;
-					}
-					toggle = !toggle;
-					check_iterations++;
-				}
-
-				llvm::Value* acc = (acc0 && acc1) ? m_ir->CreateAdd(acc0, acc1): (acc0 ? acc0 : acc1);
-
-				// Create the checksum
-				u32 checksum[16] = {0};
-
-				for (u32 j = 0; j < func.data.size(); j += 16) // Process 16 elements per iteration
-				{
-					for (u32 i = 0; i < 16; i++)
-					{
-						if (j + i < func.data.size())
-						{
-							checksum[i] += func.data[j + i];
-						}
-					}
-				}
-
-				auto* const_vector = ConstantDataVector::get(m_context, llvm::ArrayRef(checksum, 16));
-				acc = m_ir->CreateXor(acc, const_vector);
-
-				// Pattern for PTEST
-				acc = m_ir->CreateBitCast(acc, get_type<u64[8]>());
-
-				llvm::Value* elem = m_ir->CreateExtractElement(acc, u64{0});
-
-				for (u32 i = 1; i < 8; i++)
-				{
-					elem = m_ir->CreateOr(elem, m_ir->CreateExtractElement(acc, i));
-				}
-
-				// Compare result with zero
-				const auto cond = m_ir->CreateICmpNE(elem, m_ir->getInt64(0));
-				m_ir->CreateCondBr(cond, label_diff, label_body, m_md_unlikely);
-#else
-				// Very cursed "checksumming" code
-				// 96 bytes per ARM checksum step
-				//vls[0] -> add
-				//vls[1], vls[2] -> add
-				//vls[3] -> add
-				//vls[4], vls[5] -> add
-				//These were uaba pairs to save ALU ops; see update_checksum for why the
-				//absolute difference had to go.
-				const auto acc_init = ConstantAggregateZero::get(get_type<u32[4]>());
-				llvm::Value* checksum_parts[4] = {acc_init, acc_init, acc_init, acc_init};
-				u32 checksum[16] = {0};
-
-				const auto update_checksum = [&](const u32* words)
-				{
-					for (u32 i = 0; i < 4; i++)
-					{
-						// SUM, not absolute difference. |a - b| is not injective: adding the
-						// same constant to both vectors leaves it unchanged, so any two code
-						// blocks differing that way checksum identically. That is not a
-						// theoretical worry here -- SPU job managers stream near-identical
-						// job binaries through the SAME local-store addresses, which is
-						// exactly the shape that collides. A false match runs one job's
-						// cached compiled block against another job's code.
-						//
-						// x86 sums every word into its accumulator lane and has no such
-						// class. Summing here costs two ALU ops per 96-byte block over the
-						// UABD trick and restores equivalent collision resistance.
-						checksum[i] += words[i];
-						checksum[4 + i] += words[4 + i] + words[8 + i];
-						checksum[8 + i] += words[12 + i];
-						checksum[12 + i] += words[16 + i] + words[20 + i];
+					case spu_itype::BR:
+					case spu_itype::BRSL:
+					case spu_itype::BRZ:
+					case spu_itype::BRNZ:
+					case spu_itype::BRHZ:
+					case spu_itype::BRHNZ:
+					case spu_itype::HBRR:
+					case spu_itype::HBRA:
+					case spu_itype::HBR:
+						return true;
+					default:
+						return false;
 					}
 				};
 
-				if (use_checksum_loop)
+				const auto get_words = [&](u32 address)
 				{
-					for (u32 j = starta; j < checksum_loop_end; j += checksum_block_size)
-					{
-						u32 words[24];
+					words_t words{};
 
-						for (u32 i = 0; i < 24; i++)
+					for (u32 part = 0; part < inputs; part++)
+					{
+						for (u32 lane = 0; lane < lanes; lane++)
 						{
-							words[i] = func.data[(j + i * 4 - start) / 4];
-						}
-
-						update_checksum(words);
-					}
-
-					const auto loop_block = BasicBlock::Create(m_context, "spu_checksum_loop", m_function);
-					const auto loop_next = BasicBlock::Create(m_context, "spu_checksum_next", m_function);
-					const auto loop_preheader = m_ir->GetInsertBlock();
-					m_ir->CreateBr(loop_block);
-
-					m_ir->SetInsertPoint(loop_block);
-					const auto offset = m_ir->CreatePHI(get_type<u32>(), 2);
-					llvm::PHINode* acc_phi[4];
-					llvm::Value* next_acc[4];
-
-					for (u32 part = 0; part < 4; part++)
-					{
-						acc_phi[part] = m_ir->CreatePHI(get_type<u32[4]>(), 2);
-						acc_phi[part]->addIncoming(checksum_parts[part], loop_preheader);
-						next_acc[part] = acc_phi[part];
-					}
-
-					offset->addIncoming(m_ir->getInt32(0), loop_preheader);
-
-					const auto offset64 = m_ir->CreateZExt(offset, get_type<u64>());
-
-					for (u32 block = 0; block < checksum_loop_blocks; block++)
-					{
-						llvm::Value* vls[6];
-
-						for (u32 part = 0; part < 6; part++)
-						{
-							vls[part] = m_ir->CreateAlignedLoad(get_type<u32[4]>(), _ptr(data_addr, m_ir->CreateAdd(offset64, m_ir->getInt64(block * checksum_block_size + part * 16))), llvm::MaybeAlign{4});
-						}
-
-						next_acc[0] = m_ir->CreateAdd(next_acc[0], vls[0]);
-						next_acc[1] = m_ir->CreateAdd(next_acc[1], m_ir->CreateAdd(vls[1], vls[2]));
-						next_acc[2] = m_ir->CreateAdd(next_acc[2], vls[3]);
-						next_acc[3] = m_ir->CreateAdd(next_acc[3], m_ir->CreateAdd(vls[4], vls[5]));
-					}
-
-					const auto next_offset = m_ir->CreateAdd(offset, m_ir->getInt32(checksum_loop_size));
-					const auto loop_again = m_ir->CreateICmpULT(next_offset, m_ir->getInt32(checksum_loop_end - starta));
-					m_ir->CreateCondBr(loop_again, loop_block, loop_next);
-
-					offset->addIncoming(next_offset, loop_block);
-
-					for (u32 part = 0; part < 4; part++)
-					{
-						acc_phi[part]->addIncoming(next_acc[part], loop_block);
-						checksum_parts[part] = next_acc[part];
-					}
-
-					check_iterations += (checksum_loop_end - starta) / checksum_block_size;
-
-					m_ir->SetInsertPoint(loop_next);
-				}
-
-				for (u32 j = use_checksum_loop ? checksum_loop_end : starta; j < end; j += checksum_block_size)
-				{
-					llvm::Value* vls[6] = {};
-					u32 words[24] = {};
-					bool any_data = false;
-
-					for (u32 part = 0; part < 6; part++)
-					{
-						int indices[4];
-						bool holes = false;
-						bool data = false;
-
-						for (u32 i = 0; i < 4; i++)
-						{
-							const u32 k = j + (part * 4 + i) * 4;
-
-							if (k < start || k >= end || !func.data[(k - start) / 4])
+							if (const u32 pc = address + part * width + lane * 4; pc < end)
 							{
-								indices[i] = 4;
-								holes      = true;
+								words[part][lane] = func.data[(pc - start) / 4];
+							}
+						}
+					}
+
+					return words;
+				};
+
+				// Mark windows containing relative branch instructions or relative branch hints
+				const auto protection = [&](const words_t& words)
+				{
+					std::array<bool, inputs> result{};
+
+					for (u32 part = 0; part < inputs; part++)
+					{
+						for (u32 lane = 0; lane < lanes; lane++)
+						{
+							result[part] = result[part] || protected_word(words[part][lane]);
+						}
+					}
+
+					return result;
+				};
+
+				// Map fixed operation slots to original input windows
+				// Protection flags move with the windows when their assignments change
+				struct checksum_plan
+				{
+					std::array<u32, inputs> order{};
+					std::array<bool, inputs> protect{};
+				};
+
+				// Choose the input permutation at compile time rather than emitting a runtime shuffle
+				// Use the same assignment for the expected checksum and generated verifier
+				const auto make_plan = [&](const bool* protect)
+				{
+					checksum_plan plan;
+					for (u32 part = 0; part < inputs; part++)
+					{
+						plan.order[part] = part;
+						plan.protect[part] = protect[part];
+					}
+
+#ifdef ARCH_ARM64
+					// With crypto, ARM slots 0/3 use ADD, 1/2 use EOR3, and 4/5 use SHA512SU1
+					constexpr std::array<u32, 2> xor_inputs{1, 2};
+					// Prefer individual SHA inputs before displacing an ADD input
+					constexpr std::array<u32, 4> replacements{4, 5, 0, 3};
+					if (!use_crypto)
+					{
+						return plan;
+					}
+
+					// Exchange the pairs when possible, keeping inputs 0/3 on ADD
+					// Preserve the two ADD, one EOR3 and one SHA512SU1 updates
+					if ((plan.protect[1] || plan.protect[2]) && !plan.protect[4] && !plan.protect[5])
+					{
+						std::swap(plan.order[1], plan.order[4]);
+						std::swap(plan.order[2], plan.order[5]);
+						std::swap(plan.protect[1], plan.protect[4]);
+						std::swap(plan.protect[2], plan.protect[5]);
+						return plan;
+					}
+#else
+					// With up to two protected inputs, collect them in the first pair for ADD
+					// Leave the second pair eligible for XOR, using 512-bit banks on every x86 target
+					constexpr std::array<u32, 2> xor_inputs{2, 3};
+					constexpr std::array<u32, 2> replacements{0, 1};
+#endif
+					// Without an eligible pair, retain the original order
+					// ARM uses four ADDs plus SHA512SU1, x86 uses two ADD pairs
+					if (std::count(plan.protect.begin(), plan.protect.end(), false) < 2)
+					{
+						return plan;
+					}
+
+					for (const u32 slot : xor_inputs)
+					{
+						if (!plan.protect[slot])
+						{
+							continue;
+						}
+
+						for (const u32 replacement : replacements)
+						{
+							if (plan.protect[replacement])
+							{
+								continue;
+							}
+
+							std::swap(plan.order[slot], plan.order[replacement]);
+							std::swap(plan.protect[slot], plan.protect[replacement]);
+							break;
+						}
+					}
+
+					return plan;
+				};
+
+				// Calculate the expected checksum from the original program
+				// Keep these operations in sync with the generated code in update()
+				const auto update_expected = [&](const words_t& words, const checksum_plan& plan)
+				{
+					const auto& order = plan.order;
+					const auto& protect = plan.protect;
+#ifdef ARCH_ARM64
+					for (u32 lane = 0; lane < lanes; lane++)
+					{
+						if (use_crypto)
+						{
+							expected[0][lane] += words[order[0]][lane];
+							expected[2][lane] += words[order[3]][lane];
+
+							if (protect[1] || protect[2])
+							{
+								expected[1][lane] += words[order[1]][lane] + words[order[2]][lane];
 							}
 							else
 							{
-								indices[i] = i;
-								data       = true;
-								words[part * 4 + i] = func.data[(k - start) / 4];
+								expected[1][lane] ^= words[order[1]][lane] ^ words[order[2]][lane];
 							}
+						}
+						else
+						{
+							expected[0][lane] += words[0][lane] + (protect[1] ? words[1][lane] : 0);
+							expected[2][lane] += words[3][lane] + (protect[2] ? words[2][lane] : 0);
+							expected[1][lane] += (protect[1] ? 0 : words[1][lane]) + (protect[2] ? 0 : words[2][lane]);
+							expected[3][lane] += words[4][lane] + words[5][lane];
+						}
+					}
+					if (use_crypto)
+					{
+						update_sha512_checksum(expected[3].data(), words[order[4]].data(), words[order[5]].data());
+					}
+#else
+					for (u32 lane = 0; lane < lanes; lane++)
+					{
+						for (u32 bank = 0; bank < states; bank++)
+						{
+							if (protect[bank * 2] || protect[bank * 2 + 1])
+							{
+								expected[bank][lane] += words[order[bank * 2]][lane] + words[order[bank * 2 + 1]][lane];
+							}
+							else
+							{
+								expected[bank][lane] ^= words[order[bank * 2]][lane] ^ words[order[bank * 2 + 1]][lane];
+							}
+						}
+					}
+#endif
+				};
+
+				// Generate the runtime checksum using the same operations and protected windows
+				const auto update = [&](auto& acc, const auto& value, const checksum_plan& plan)
+				{
+					const auto& order = plan.order;
+					const auto& protect = plan.protect;
+#ifdef ARCH_ARM64
+					acc[0] = m_ir->CreateAdd(acc[0], value[order[0]]);
+					acc[2] = m_ir->CreateAdd(acc[2], value[order[3]]);
+
+					if (use_crypto)
+					{
+						const auto x = value[order[1]];
+						const auto y = value[order[2]];
+						if (protect[1] || protect[2])
+						{
+							acc[1] = m_ir->CreateAdd(acc[1], m_ir->CreateAdd(x, y));
+						}
+						else if (x != zero || y != zero)
+						{
+							acc[1] = m_ir->CreateCall(get_intrinsic<u32[4]>(llvm::Intrinsic::aarch64_crypto_eor3u), {acc[1], x, y});
+						}
+
+						if (value[order[4]] != zero || value[order[5]] != zero)
+						{
+							acc[3] = m_ir->CreateBitCast(m_ir->CreateCall(get_intrinsic(llvm::Intrinsic::aarch64_crypto_sha512su1),
+								{m_ir->CreateBitCast(acc[3], get_type<u64[2]>()),
+									m_ir->CreateBitCast(value[order[4]], get_type<u64[2]>()),
+									m_ir->CreateBitCast(value[order[5]], get_type<u64[2]>())}), type);
+						}
+					}
+					else
+					{
+						if (protect[1])
+						{
+							acc[0] = m_ir->CreateAdd(acc[0], value[1]);
+						}
+
+						if (protect[2])
+						{
+							acc[2] = m_ir->CreateAdd(acc[2], value[2]);
+						}
+
+						const auto x = protect[1] ? zero : value[1];
+						const auto y = protect[2] ? zero : value[2];
+						acc[1] = m_ir->CreateAdd(acc[1], m_ir->CreateAdd(x, y));
+						acc[3] = m_ir->CreateAdd(acc[3], m_ir->CreateAdd(value[4], value[5]));
+					}
+#else
+					for (u32 bank = 0; bank < states; bank++)
+					{
+						if (protect[bank * 2] || protect[bank * 2 + 1])
+						{
+							acc[bank] = m_ir->CreateAdd(acc[bank], m_ir->CreateAdd(value[order[bank * 2]], value[order[bank * 2 + 1]]));
+						}
+						else
+						{
+							acc[bank] = m_ir->CreateXor(acc[bank], m_ir->CreateXor(value[order[bank * 2]], value[order[bank * 2 + 1]]));
+						}
+					}
+#endif
+				};
+
+				// Count nonempty 96-byte ARM / 64-byte x86 chunks as before
+				for (u32 j = starta; j < end; j += counter_bytes)
+				{
+					for (u32 k = j; k < std::min(end, j + counter_bytes); k += 4)
+					{
+						if (func.data[(k - start) / 4])
+						{
+							check_iterations++;
+							break;
+						}
+					}
+				}
+
+				// Keep short spans unrolled and only loop over complete, hole-free bodies
+				bool use_loop = loop_end - starta >= loop_bytes * 2;
+
+				for (u32 j = starta; use_loop && j < loop_end; j += 4)
+				{
+					if (!func.data[(j - start) / 4])
+					{
+						use_loop = false;
+					}
+				}
+
+				std::array<bool, inputs * loop_blocks> loop_protection{};
+				std::array<checksum_plan, loop_blocks> loop_plans{};
+				if (use_loop)
+				{
+					// Find protected window positions across all iterations before calculating
+					// the expected checksum
+					// Each position uses the same operation in every iteration
+					for (u32 j = starta; j < loop_end; j += block_bytes)
+					{
+						const auto flags = protection(get_words(j));
+						const u32 slot = ((j - starta) / block_bytes % loop_blocks) * inputs;
+						for (u32 part = 0; part < inputs; part++)
+						{
+							loop_protection[slot + part] |= flags[part];
+						}
+					}
+
+					// Build shared plans only after every iteration has contributed its flags
+					for (u32 block = 0; block < loop_blocks; block++)
+					{
+						loop_plans[block] = make_plan(loop_protection.data() + block * inputs);
+					}
+
+					for (u32 j = starta; j < loop_end; j += block_bytes)
+					{
+						update_expected(get_words(j), loop_plans[(j - starta) / block_bytes % loop_blocks]);
+					}
+				}
+
+
+				if (use_loop)
+				{
+					const auto preheader = m_ir->GetInsertBlock();
+					const auto body = BasicBlock::Create(m_context, "spu_checksum_loop", m_function);
+					const auto next = BasicBlock::Create(m_context, "spu_checksum_next", m_function);
+					m_ir->CreateBr(body);
+					m_ir->SetInsertPoint(body);
+					const auto offset = m_ir->CreatePHI(m_ir->getInt32Ty(), 2);
+					offset->addIncoming(m_ir->getInt32(0), preheader);
+					std::array<llvm::PHINode*, states> phis;
+					for (u32 bank = 0; bank < states; bank++)
+					{
+						phis[bank] = m_ir->CreatePHI(type, 2);
+						phis[bank]->addIncoming(accumulators[bank], preheader);
+						accumulators[bank] = phis[bank];
+					}
+					const auto offset64 = m_ir->CreateZExt(offset, m_ir->getInt64Ty());
+					for (u32 block = 0; block < loop_blocks; block++)
+					{
+						std::array<llvm::Value*, inputs> value;
+
+						for (u32 part = 0; part < inputs; part++)
+						{
+							value[part] = m_ir->CreateAlignedLoad(type, _ptr(data_addr, m_ir->CreateAdd(offset64, m_ir->getInt64(block * block_bytes + part * width))), llvm::MaybeAlign{4});
+						}
+
+						update(accumulators, value, loop_plans[block]);
+					}
+					const auto next_offset = m_ir->CreateAdd(offset, m_ir->getInt32(loop_bytes));
+					m_ir->CreateCondBr(m_ir->CreateICmpULT(next_offset, m_ir->getInt32(loop_end - starta)), body, next);
+					offset->addIncoming(next_offset, body);
+					for (u32 bank = 0; bank < states; bank++)
+					{
+						phis[bank]->addIncoming(accumulators[bank], body);
+					}
+					m_ir->SetInsertPoint(next);
+				}
+
+				for (u32 j = use_loop ? loop_end : starta; j < end; j += block_bytes)
+				{
+					const auto words = get_words(j);
+					const auto flags = protection(words);
+					const auto plan = make_plan(flags.data());
+					std::array<llvm::Value*, inputs> value;
+					value.fill(zero);
+					bool any_data = false;
+
+					for (u32 part = 0; part < inputs; part++)
+					{
+						int indices[16];
+						bool data = false;
+						bool holes = false;
+
+						for (u32 lane = 0; lane < lanes; lane++)
+						{
+							const bool active = words[part][lane] != 0;
+							indices[lane] = active ? lane : lanes;
+							data |= active;
+							holes |= !active;
 						}
 
 						if (!data)
 						{
-							vls[part] = acc_init;
 							continue;
 						}
 
 						any_data = true;
+						const u32 address = j + part * width;
 
-						// Load unaligned code block from LS
-						vls[part] = m_ir->CreateAlignedLoad(get_type<u32[4]>(), _ptr(data_addr, j + part * 16 - starta), llvm::MaybeAlign{4});
-
-						// Mask if necessary
-						if (holes)
+						if (address + width <= end)
 						{
-							vls[part] = m_ir->CreateShuffleVector(vls[part], acc_init, llvm::ArrayRef(indices, 4));
+							value[part] = m_ir->CreateAlignedLoad(type, _ptr(data_addr, address - starta), llvm::MaybeAlign{4});
+							if (holes)
+							{
+								value[part] = m_ir->CreateShuffleVector(value[part], zero, llvm::ArrayRef(indices, lanes));
+							}
+						}
+						else
+						{
+							// Do not read past the declared tail for an incomplete vector
+							for (u32 lane = 0; lane < lanes; lane++)
+							{
+								if (words[part][lane])
+								{
+									value[part] = m_ir->CreateInsertElement(value[part], m_ir->CreateAlignedLoad(m_ir->getInt32Ty(), _ptr(data_addr, address + lane * 4 - starta), llvm::MaybeAlign{4}), lane);
+								}
+							}
 						}
 					}
 
-					if (!any_data)
+					if (any_data)
 					{
-						// Skip full-sized holes
-						continue;
+						update(accumulators, value, plan);
+						update_expected(words, plan);
 					}
-
-					checksum_parts[0] = m_ir->CreateAdd(checksum_parts[0], vls[0]);
-					checksum_parts[1] = m_ir->CreateAdd(checksum_parts[1], m_ir->CreateAdd(vls[1], vls[2]));
-					checksum_parts[2] = m_ir->CreateAdd(checksum_parts[2], vls[3]);
-					checksum_parts[3] = m_ir->CreateAdd(checksum_parts[3], m_ir->CreateAdd(vls[4], vls[5]));
-
-					update_checksum(words);
-
-					check_iterations++;
 				}
 
-				llvm::Value* elem = nullptr;
+#ifdef ARCH_ARM64
+				// The four states' differences are ORed as vectors and tested once (UMAXV), instead of
+				// moving each 64-bit half to a general register and ORing it there: three vector ORs and
+				// one reduction in place of eight moves and seven ORs. This runs on every entry to a
+				// program of 48 words or more; in The Last of Us these entry checks are a fifth of the
+				// compiled SPU code's time (Odin 3, 11-12 profile).
+				llvm::Value* difference_vec = nullptr;
 
-				for (u32 part = 0; part < 4; part++)
+				for (u32 bank = 0; bank < states; bank++)
 				{
-					auto* const_vector = ConstantDataVector::get(m_context, llvm::ArrayRef(checksum + part * 4, 4));
-					llvm::Value* acc = m_ir->CreateXor(checksum_parts[part], const_vector);
-					acc = m_ir->CreateBitCast(acc, get_type<u64[2]>());
+					const auto constant = ConstantDataVector::get(m_context, llvm::ArrayRef(expected[bank].data(), lanes));
+					const auto x = m_ir->CreateXor(accumulators[bank], constant);
+					difference_vec = difference_vec ? m_ir->CreateOr(difference_vec, x) : x;
+				}
 
-					for (u32 i = 0; i < 2; i++)
+				const auto difference = m_ir->CreateCall(get_intrinsic<u32, u32[4]>(llvm::Intrinsic::aarch64_neon_umaxv), {difference_vec});
+
+				// Compare result with zero
+				m_ir->CreateCondBr(m_ir->CreateICmpNE(difference, m_ir->getInt32(0)), label_diff, label_body, m_md_unlikely);
+#else
+				accumulators[0] = m_ir->CreateAdd(accumulators[0], accumulators[1]);
+
+				for (u32 lane = 0; lane < lanes; lane++)
+				{
+					expected[0][lane] += expected[1][lane];
+				}
+
+				constexpr u32 checksum_states = 1;
+				llvm::Value* difference = nullptr;
+
+				for (u32 bank = 0; bank < checksum_states; bank++)
+				{
+					const auto constant = ConstantDataVector::get(m_context, llvm::ArrayRef(expected[bank].data(), lanes));
+					const auto halves = m_ir->CreateBitCast(m_ir->CreateXor(accumulators[bank], constant), FixedVectorType::get(m_ir->getInt64Ty(), lanes / 2));
+					for (u32 lane = 0; lane < lanes / 2; lane++)
 					{
-						const auto lane = m_ir->CreateExtractElement(acc, i);
-						elem = elem ? m_ir->CreateOr(elem, lane) : lane;
+						const auto item = m_ir->CreateExtractElement(halves, lane);
+						difference = difference ? m_ir->CreateOr(difference, item) : item;
 					}
 				}
 
 				// Compare result with zero
-				const auto cond = m_ir->CreateICmpNE(elem, m_ir->getInt64(0));
-				m_ir->CreateCondBr(cond, label_diff, label_body, m_md_unlikely);
+				m_ir->CreateCondBr(m_ir->CreateICmpNE(difference, m_ir->getInt64(0)), label_diff, label_body, m_md_unlikely);
 #endif
 			}
 #ifdef ARCH_ARM64
@@ -2793,23 +3063,44 @@ public:
 
 		// Call the entry function chunk
 		const auto entry_chunk = add_function(m_pos);
-		const auto entry_call = m_ir->CreateCall(entry_chunk->chunk, {m_thread, m_lsptr, m_base_pc});
-		entry_call->setCallingConv(entry_chunk->chunk->getCallingConv());
 
 		const auto dispatcher = llvm::cast<llvm::Function>(m_module->getOrInsertFunction("spu_dispatcher", main_func->getType()).getCallee());
 		m_engine->updateGlobalMapping("spu_dispatcher", reinterpret_cast<u64>(spu_runtime::tr_all));
 		dispatcher->setCallingConv(main_func->getCallingConv());
 
-		// Proceed to the next code
-		if (entry_chunk->chunk->getReturnType() != get_type<void>())
+		if (m_hooked)
 		{
-			const auto next_call = m_ir->CreateCall(main_func->getFunctionType(), entry_call, {m_thread, m_lsptr, m_ir->getInt64(0)});
+			// The hook may run a native version in place of the translated code (still built): then it
+			// returns 0x80000000 | the address to continue at, and the dispatcher carries on from there as
+			// after any indirect branch. Otherwise it returns 0 and the translated code runs as usual.
+			const auto hook = call("spu_native_entry", &spu_native::entry, m_thread, m_lsptr, m_ir->getInt32(start0), m_ir->getInt64(m_hash_start));
+			const auto native_ran = llvm::BasicBlock::Create(m_context, "", m_function);
+			const auto translated = llvm::BasicBlock::Create(m_context, "", m_function);
+			m_ir->CreateCondBr(m_ir->CreateICmpSLT(hook, m_ir->getInt32(0)), native_ran, translated, m_md_unlikely);
+			m_ir->SetInsertPoint(native_ran);
+			m_ir->CreateStore(m_ir->CreateAnd(hook, 0x3fffc), spu_ptr(&spu_thread::pc));
+			const auto next_call = m_ir->CreateCall(main_func->getFunctionType(), dispatcher, {m_thread, m_lsptr, m_ir->getInt64(0)});
 			next_call->setCallingConv(main_func->getCallingConv());
 			next_call->setTailCall();
+			m_ir->CreateRetVoid();
+			m_ir->SetInsertPoint(translated);
 		}
-		else
+
 		{
-			entry_call->setTailCall();
+			const auto entry_call = m_ir->CreateCall(entry_chunk->chunk, {m_thread, m_lsptr, m_base_pc});
+			entry_call->setCallingConv(entry_chunk->chunk->getCallingConv());
+
+			// Proceed to the next code
+			if (entry_chunk->chunk->getReturnType() != get_type<void>())
+			{
+				const auto next_call = m_ir->CreateCall(main_func->getFunctionType(), entry_call, {m_thread, m_lsptr, m_ir->getInt64(0)});
+				next_call->setCallingConv(main_func->getCallingConv());
+				next_call->setTailCall();
+			}
+			else
+			{
+				entry_call->setTailCall();
+			}
 		}
 
 		m_ir->CreateRetVoid();
@@ -2986,7 +3277,7 @@ public:
 
 										m_ir->SetInsertPoint(cblock);
 
-										ensure(bfound->second.block_end->getTerminator());
+										ensure(llvm_has_terminator(bfound->second.block_end));
 									}
 
 									_phi->addIncoming(value, bfound->second.block_end);
@@ -3500,7 +3791,7 @@ public:
 						fmt::throw_exception("LLVM: Reduced Loop Pattern: Exit(2) too early at 0x%x", m_pos);
 					}
 
-					if (m_ir->GetInsertBlock()->getTerminator())
+					if (llvm_has_terminator(m_ir->GetInsertBlock()))
 					{
 						fmt::throw_exception("LLVM: Reduced Loop Pattern: Exit(3) too early at 0x%x", m_pos);
 					}
@@ -3653,7 +3944,7 @@ public:
 				m_reduced_loop_info = nullptr;
 
 				// Emit instructions
-				for (m_pos = baddr; m_pos >= start && m_pos < end && !m_ir->GetInsertBlock()->getTerminator(); m_pos += 4)
+				for (m_pos = baddr; m_pos >= start && m_pos < end && !llvm_has_terminator(m_ir->GetInsertBlock()); m_pos += 4)
 				{
 					if (m_pos != baddr && m_block_info[m_pos / 4])
 					{
@@ -3674,6 +3965,18 @@ public:
 					else
 						m_next_op = func.data[(m_pos - start) / 4 + 1];
 
+#ifdef __APPLE__
+					// Park a failed guest poll before a listed instruction; the pc and the word must both match
+					for (const auto& [site_pc, site_word] : m_poll_park_sites)
+					{
+						if (m_pos == site_pc && op == site_word)
+						{
+							spu_log.notice("SPU poll park: compiled in at 0x%05x in %s", m_pos, m_hash);
+							call("spu_poll_park", &exec_poll_park, m_thread);
+						}
+					}
+
+#endif
 					switch (m_inst_attrs[(m_pos - start) / 4])
 					{
 					case inst_attr::putllc0:
@@ -3731,7 +4034,7 @@ public:
 				}
 
 				// Finalize block with fallthrough if necessary
-				if (!m_ir->GetInsertBlock()->getTerminator())
+				if (!llvm_has_terminator(m_ir->GetInsertBlock()))
 				{
 					const u32 target = m_pos == baddr ? baddr : m_pos & 0x3fffc;
 
@@ -3755,6 +4058,33 @@ public:
 				}
 
 				ensure(m_block->block_end);
+			}
+
+			// ARMSX3: the dominator trees below read every block's terminator, and since LLVM 23
+			// getTerminator() no longer answers null for a block without one (LLVM 22 took that block for
+			// an exit). An empty block nothing branches to, made by a pattern that then went another way,
+			// gets the unreachable LLVM 22 in effect gave it, and later passes delete it. Any other block
+			// without a terminator is a recompiler bug: it is named, and this function is left to the
+			// interpreter rather than crashing the app in the dominator tree.
+			for (llvm::BasicBlock& bb : *m_function)
+			{
+				if (llvm_has_terminator(&bb))
+				{
+					continue;
+				}
+
+				if (bb.empty() && llvm::pred_empty(&bb))
+				{
+					llvm::IRBuilderBase::InsertPointGuard guard(*m_ir);
+					m_ir->SetInsertPoint(&bb);
+					m_ir->CreateUnreachable();
+					continue;
+				}
+
+				spu_log.error("[%s] Block '%s' of %s has no terminator (%s, %u instructions, %u predecessors); range 0x%x..0x%x, entry 0x%x; not compiled",
+					m_hash, bb.getName().str(), m_function->getName().str(), bb.empty() ? "empty" : bb.back().getOpcodeName(), static_cast<u32>(bb.size()),
+					static_cast<u32>(std::distance(llvm::pred_begin(&bb), llvm::pred_end(&bb))), start, end, m_entry);
+				return nullptr;
 			}
 
 			// Work on register stores.
@@ -4375,7 +4705,7 @@ public:
 			print_ir();
 		}
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 		// Apple Silicon W^X: enter write mode for JIT memory and pair
 		// it with an RAII guard so execute mode is restored on every
 		// exit path (the early "return nullptr" below would otherwise
@@ -4407,7 +4737,17 @@ public:
 				}
 				else if (const std::string& obj_cache = m_spurt->get_obj_cache_path(); !obj_cache.empty())
 				{
-					// DISABLED: cached SPU objects are not safe to reuse across processes on ARM64.
+					// ON again since 11-08, with the cause below fixed. Every host address the
+					// recompiler used to bake (g_timebase_offs in RDCH and WRCH SPU_RdDec/SPU_WrDec,
+					// vm::g_pages in WRCH's MFC check and the Killzone 3 guard in A) now goes
+					// through host_data_ptr, a relocatable global resolved when the object loads,
+					// from Jeen's iOS port (231adcea6). As a backstop, JITLLVM.cpp walks each
+					// module's IR before writing it and never writes one that still turns a
+					// constant in [2^32, 2^48) into a pointer, and checks every object it reads
+					// back. ARMSX3_SPU_OBJ_CACHE=0 in driver_env.txt turns the cache off.
+					//
+					// What it was disabled for: cached SPU objects were not safe to reuse across
+					// processes on ARM64.
 					//
 					// This branch used to call the cache-less try_add overload, so ARM64 never wrote
 					// SPU objects at all and recompiled every session. Passing obj_cache here made it
@@ -4431,7 +4771,12 @@ public:
 					// two more places -- so the cache is only sound once every such site goes through
 					// a relocatable symbol instead of IntToPtr(getInt64(...)). Until then, correctness
 					// over the boot time: recompile per session, as ARM64 always did before.
+#if (defined(__APPLE__) || defined(__ANDROID__)) && defined(ARCH_ARM64)
+					// Every host address goes through host_data_ptr here, so the cached object is safe to load
+					added = m_jit.try_add(std::move(_module), obj_cache, llvm_error);
+#else
 					added = m_jit.try_add(std::move(_module), llvm_error);
+#endif
 				}
 				else
 				{
@@ -4533,7 +4878,7 @@ public:
 			fs::write_file(m_spurt->get_cache_path() + "spu-ir.log", fs::create + fs::write + fs::append, llvm_log);
 		}
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 		pthread_jit_write_protect_np(true);
 #endif
 #if defined(ARCH_ARM64)
@@ -4788,7 +5133,7 @@ public:
 						}
 					}
 
-					if (!m_ir->GetInsertBlock()->getTerminator())
+					if (!llvm_has_terminator(m_ir->GetInsertBlock()))
 					{
 						if (check)
 						{
@@ -4812,7 +5157,7 @@ public:
 							// Normal instruction.
 							(this->*decode(op))({op});
 
-							if (check && !m_ir->GetInsertBlock()->getTerminator())
+							if (check && !llvm_has_terminator(m_ir->GetInsertBlock()))
 							{
 								call("spu_interp_check", &interp_check, m_thread, m_ir->getTrue());
 							}
@@ -4880,7 +5225,7 @@ public:
 							m_ir->CreateRetVoid();
 						}
 
-						if (!m_ir->GetInsertBlock()->getTerminator())
+						if (!llvm_has_terminator(m_ir->GetInsertBlock()))
 						{
 							// Call next instruction.
 							const auto _stop = BasicBlock::Create(m_context, "", f);
@@ -5219,6 +5564,40 @@ public:
 		return exec_rdch(_spu, SPU_RdInMbox);
 	}
 
+#ifdef __APPLE__
+	// Sleeps a guest poll that keeps failing, since nothing wakes a guest polling with a plain GET
+	static void exec_poll_park(spu_thread* _spu)
+	{
+		thread_local u64 streak_start = 0;
+		thread_local u64 last_exit = 0;
+		thread_local bool told = false;
+
+		const u64 now = get_system_time();
+
+		// A gap of more than 10 us since the previous call returned means the guest did other work: restart the count
+		if (now - last_exit > 10)
+		{
+			streak_start = now;
+		}
+
+		if (now - streak_start >= 100)
+		{
+			if (!told)
+			{
+				told = true;
+				spu_log.notice("SPU poll park: thread '%s' (id 0x%x) parks: its failed poll has repeated for 100 us", *_spu->spu_tname.load(), _spu->id);
+			}
+
+			_spu->state += cpu_flag::wait;
+			std::this_thread::sleep_for(std::chrono::microseconds(50));
+			static_cast<void>(_spu->test_stopped());
+		}
+
+		// Taken after any sleep, so the sleep never reads as a gap
+		last_exit = get_system_time();
+	}
+
+#endif
 	static u32 exec_read_dec(spu_thread* _spu)
 	{
 		const u32 res = _spu->read_dec().first;
@@ -5372,7 +5751,11 @@ public:
 #if defined(ARCH_X64) || defined(ARCH_ARM64)
 			if (utils::get_tsc_freq() && !(g_cfg.core.spu_loop_detection) && (g_cfg.core.clocks_scale == 100))
 			{
+#if defined(__APPLE__) || defined(__ANDROID__)
+				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), host_data_ptr("spu_host_g_timebase_offs", &g_timebase_offs));
+#else
 				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&g_timebase_offs)), get_type<u64*>()));
+#endif
 				const auto timestamp = m_ir->CreateLoad(get_type<u64>(), spu_ptr(&spu_thread::ch_dec_start_timestamp));
 				const auto dec_value = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::ch_dec_value));
 				// Upstream 61a260482 widened this path to ARM64 using llvm.readcyclecounter, but on
@@ -5475,6 +5858,25 @@ public:
 
 	llvm::Value* wait_rchcnt(u32 off, u32 inv = 0)
 	{
+#ifdef __APPLE__
+		// suspend_all waits until every thread has cpu_flag::wait, so a blocking wait must set it as get_ch_value does
+		auto wait_on_channel = [](spu_thread* _spu, spu_channel* ch, u32 is_read) -> u32
+		{
+			_spu->state += cpu_flag::wait;
+
+			if (is_read)
+			{
+				ch->pop_wait(*_spu, false);
+			}
+			else
+			{
+				ch->push_wait(*_spu, 0, false);
+			}
+
+			static_cast<void>(_spu->test_stopped());
+			return ch->get_count();
+		};
+#else
 		auto wait_on_channel = [](spu_thread* _spu, spu_channel* ch, u32 is_read) -> u32
 		{
 			if (is_read)
@@ -5488,6 +5890,7 @@ public:
 
 			return ch->get_count();
 		};
+#endif
 
 		return m_ir->CreateXor(call("wait_on_spu_channel", +wait_on_channel, m_thread, _ptr(m_thread, off), m_ir->getInt32(inv == 0u)), m_ir->getInt32(inv));
 	}
@@ -5563,10 +5966,21 @@ public:
 			}
 			case SPU_RdInMbox:
 			{
+#ifdef __APPLE__
+				// Sets cpu_flag::wait for suspend_all, as wait_on_channel above does
+				auto wait_inbox = [](spu_thread* _spu, spu_channel_4_t* ch) -> u32
+				{
+					_spu->state += cpu_flag::wait;
+					ch->pop_wait(*_spu, false);
+					static_cast<void>(_spu->test_stopped());
+					return ch->get_count();
+				};
+#else
 				auto wait_inbox = [](spu_thread* _spu, spu_channel_4_t* ch) -> u32
 				{
 					return ch->pop_wait(*_spu, false), ch->get_count();
 				};
+#endif
 
 				res.value = call("wait_spu_inbox", +wait_inbox, m_thread, spu_ptr(&spu_thread::ch_in_mbox));
 				break;
@@ -5959,7 +6373,14 @@ public:
 						csize = -1;
 					}
 
-					llvm::Value* src = _ptr(m_lsptr, zext<u64>(lsa).eval(m_ir));
+					// do_dma_transfer addresses the local store as ls + (lsa & 0x3ffff). MFC_LSA is kept
+					// raw (the C++ path reads the same field and masks it there), so mask it here too:
+					// in LittleBigPlanet 2 an SPU with damaged code put 0x10111213 in MFC_LSA, and this
+					// copy wrote that far past the local-store base and killed the app with SIGSEGV.
+					// A transfer that starts near the end runs on into the mirror map_ls puts after the
+					// local store and wraps to LS 0, exactly as the copy in do_dma_transfer does. With the
+					// 16 KB cap below, the copy never reaches past ls + 0x43fff. Contributed by k1r4ct (PR #225).
+					llvm::Value* src = _ptr(m_lsptr, zext<u64>(lsa & 0x3ffff).eval(m_ir));
 					llvm::Value* dst = _ptr(m_memptr, zext<u64>(eal).eval(m_ir));
 
 					if (cmd & MFC_GET_CMD)
@@ -6003,8 +6424,12 @@ public:
 							? (vm::page_readable | vm::page_allocated)
 							: (vm::page_writable | vm::page_allocated);
 
+#if defined(__APPLE__) || defined(__ANDROID__)
+						const auto pages = host_data_ptr("spu_host_vm_g_pages", vm::g_pages.data());
+#else
 						const auto pages = m_ir->CreateIntToPtr(
 							m_ir->getInt64(reinterpret_cast<u64>(vm::g_pages.data())), get_type<u8*>());
+#endif
 
 						const auto flags_at = [&](llvm::Value* addr) -> llvm::Value*
 						{
@@ -6012,16 +6437,28 @@ public:
 							return m_ir->CreateLoad(get_type<u8>(), m_ir->CreateGEP(get_type<u8>(), pages, idx));
 						};
 
+						const auto size32 = m_ir->CreateZExt(size.value, get_type<u32>());
+
 						const auto last = m_ir->CreateAdd(eal.value,
-							m_ir->CreateSub(m_ir->CreateZExt(size.value, get_type<u32>()), m_ir->getInt32(1)));
+							m_ir->CreateSub(size32, m_ir->getInt32(1)));
 
 						const auto both = m_ir->CreateAnd(flags_at(eal.value), flags_at(last));
 
 						const auto unbacked = m_ir->CreateICmpNE(
 							m_ir->CreateAnd(both, m_ir->getInt8(need)), m_ir->getInt8(need));
 
-						const auto to_cpp = m_ir->CreateOr(
-							m_ir->CreateICmpUGE(eal.value, m_ir->getInt32(0xe0000000)), unbacked);
+						// A size above 0x4000 goes to process_mfc_cmd too: it refuses the command ("Unknown
+						// command") where the copy below would go ahead, and the 16 KB cap is what the page
+						// test above assumes. With a constant size, the usual case, the test folds away.
+						// The LSA needs no test here: masked as above, any LSA and any size up to 16 KB stay
+						// inside the local store and its mirror. Do not send odd LSAs to the C++ path for the
+						// wrap either: its copy moves 16 bytes per step (always, on ARM64) and never stops
+						// for a size that is not 1, 2, 4, 8 or a multiple of 16, a size the copy below
+						// handles without leaving the mirror, so it would make a damaged command less safe.
+						const auto bad_size = m_ir->CreateICmpUGT(size32, m_ir->getInt32(0x4000));
+
+						const auto to_cpp = m_ir->CreateOr(m_ir->CreateOr(
+							m_ir->CreateICmpUGE(eal.value, m_ir->getInt32(0xe0000000)), unbacked), bad_size);
 
 						m_ir->CreateCondBr(to_cpp, mmio, copy, m_md_unlikely);
 						m_ir->SetInsertPoint(mmio);
@@ -6120,6 +6557,14 @@ public:
 						call("spu_memcpy", +spu_memcpy, dst, src, zext<u32>(size).eval(m_ir));
 					}
 
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+					// ARM can satisfy a later load before this GET's loads, which x86 never allows
+					if (cmd & MFC_GET_CMD)
+					{
+						m_ir->CreateFence(llvm::AtomicOrdering::Acquire);
+					}
+
+#endif
 					// Disable certain thing
 					m_ir->CreateStore(m_ir->getInt32(0), spu_ptr(&spu_thread::last_faddr));
 					m_ir->CreateBr(next);
@@ -6284,7 +6729,11 @@ public:
 #if defined(ARCH_X64) || defined(ARCH_ARM64)
 			if (utils::get_tsc_freq() && !(g_cfg.core.spu_loop_detection) && (g_cfg.core.clocks_scale == 100))
 			{
+#if defined(__APPLE__) || defined(__ANDROID__)
+				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), host_data_ptr("spu_host_g_timebase_offs", &g_timebase_offs));
+#else
 				const auto timebase_offs = m_ir->CreateLoad(get_type<u64>(), m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&g_timebase_offs)), get_type<u64*>()));
+#endif
 				// Upstream 61a260482 widened this path to ARM64 using llvm.readcyclecounter, but on
 				// AArch64 that lowers to MRS PMCCNTR_EL0 -- the performance counter, which userspace
 				// cannot read on Android and which runs at the DVFS-varying core clock. The maths
@@ -6635,8 +7084,12 @@ public:
 			spu_log.notice("Killzone 3: KD-tree traversal guard compiled in at LS 0x21238 (%s)", Emu.GetTitleID());
 
 			const auto ea = eval(extract(get_vr(op.rt), 3)).value;
+#if defined(__APPLE__) || defined(__ANDROID__)
+			const auto pages = host_data_ptr("spu_host_vm_g_pages", vm::g_pages.data());
+#else
 			const auto pages = m_ir->CreateIntToPtr(
 				m_ir->getInt64(reinterpret_cast<u64>(vm::g_pages.data())), get_type<u8*>());
+#endif
 			const auto idx = m_ir->CreateLShr(m_ir->CreateZExt(ea, get_type<u64>()), 12);
 			const auto flags = m_ir->CreateLoad(get_type<u8>(), m_ir->CreateGEP(get_type<u8>(), pages, idx));
 			const auto backed = m_ir->CreateICmpNE(
@@ -10578,6 +11031,36 @@ public:
 		return addr;
 	}
 
+	// ARMSX3: the end of a conditional branch through a register (BIZ, BINZ, BIHZ, BIHNZ). When the
+	// analyser offered the program's own entry as a target (a loop going back to its start, see
+	// spu_recompiler_base::analyse), going there when the register holds it stays inside the
+	// compiled code like a direct branch back would; any other address leaves through the dispatcher
+	// as before. One switch in the block that branches, so the entry block's PHI nodes see this
+	// block as their predecessor (add_block connects them to m_block->block_end).
+	void cond_branch_indirect(llvm::Value* cond, spu_opcode_t op, value_t<u32> addr)
+	{
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(ARCH_ARM64))
+		const auto tfound = m_targets.find(m_pos);
+
+		if (!m_interp_magn && !op.d && !op.e && !(m_finfo && m_finfo->fn) && g_cfg.core.spu_block_size == spu_block_size_type::safe &&
+			tfound != m_targets.end() && std::count(tfound->second.begin(), tfound->second.end(), m_entry) && m_block_info[m_entry / 4] &&
+			m_block && m_block->block_end == m_ir->GetInsertBlock())
+		{
+			const auto self = add_block(m_entry);
+			const auto exit = add_block_indirect(op, addr);
+			const auto next = add_block_next();
+			const auto is_self = m_ir->CreateICmpEQ(addr.value, m_ir->getInt32(m_entry));
+			const auto taken = m_ir->CreateSelect(is_self, m_ir->getInt32(1), m_ir->getInt32(2));
+			const auto sw = m_ir->CreateSwitch(m_ir->CreateSelect(cond, taken, m_ir->getInt32(0)), next, 2);
+			sw->addCase(m_ir->getInt32(1), self);
+			sw->addCase(m_ir->getInt32(2), exit);
+			return;
+		}
+#endif
+		const auto target = add_block_indirect(op, addr);
+		m_ir->CreateCondBr(cond, target, add_block_next());
+	}
+
 	llvm::BasicBlock* add_block_indirect(spu_opcode_t op, value_t<u32> addr, bool ret = true)
 	{
 		if (m_interp_magn)
@@ -10731,8 +11214,7 @@ public:
 			m_block->block_end = m_ir->GetInsertBlock();
 			const auto cond = eval(extract(bitcast<u32[4]>(as), 0) == 0);
 			const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
-			const auto target = add_block_indirect(op, addr);
-			m_ir->CreateCondBr(cond.value, target, add_block_next());
+			cond_branch_indirect(cond.value, op, addr);
 			return;
 		}
 
@@ -10746,8 +11228,7 @@ public:
 			const auto b = extract(bitcast<u64[2]>(as), 1);
 			const auto cond = eval((a | b) == 0);
 			const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
-			const auto target = add_block_indirect(op, addr);
-			m_ir->CreateCondBr(cond.value, target, add_block_next());
+			cond_branch_indirect(cond.value, op, addr);
 			return;
 		}
 
@@ -10763,8 +11244,7 @@ public:
 				const auto a = get_vr<s8[16]>(op.rt);
 				const auto cond = eval(bitcast<s16>(trunc<bool[16]>(a)) >= 0);
 				const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
-				const auto target = add_block_indirect(op, addr);
-				m_ir->CreateCondBr(cond.value, target, add_block_next());
+				cond_branch_indirect(cond.value, op, addr);
 				return true;
 			}
 
@@ -10777,8 +11257,7 @@ public:
 #endif
 		const auto cond = eval(extract(get_vr(op.rt), 3) == 0);
 		const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
-		const auto target = add_block_indirect(op, addr);
-		m_ir->CreateCondBr(cond.value, target, add_block_next());
+		cond_branch_indirect(cond.value, op, addr);
 	}
 
 	void BINZ(spu_opcode_t op) //
@@ -10794,8 +11273,7 @@ public:
 			m_block->block_end = m_ir->GetInsertBlock();
 			const auto cond = eval(extract(bitcast<u32[4]>(as), 0) != 0);
 			const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
-			const auto target = add_block_indirect(op, addr);
-			m_ir->CreateCondBr(cond.value, target, add_block_next());
+			cond_branch_indirect(cond.value, op, addr);
 			return;
 		}
 
@@ -10809,8 +11287,7 @@ public:
 			const auto b = extract(bitcast<u64[2]>(as), 1);
 			const auto cond = eval((a | b) != 0);
 			const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
-			const auto target = add_block_indirect(op, addr);
-			m_ir->CreateCondBr(cond.value, target, add_block_next());
+			cond_branch_indirect(cond.value, op, addr);
 			return;
 		}
 
@@ -10826,8 +11303,7 @@ public:
 				const auto a = get_vr<s8[16]>(op.rt);
 				const auto cond = eval(bitcast<s16>(trunc<bool[16]>(a)) < 0);
 				const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
-				const auto target = add_block_indirect(op, addr);
-				m_ir->CreateCondBr(cond.value, target, add_block_next());
+				cond_branch_indirect(cond.value, op, addr);
 				return true;
 			}
 
@@ -10840,8 +11316,7 @@ public:
 #endif
 		const auto cond = eval(extract(get_vr(op.rt), 3) != 0);
 		const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
-		const auto target = add_block_indirect(op, addr);
-		m_ir->CreateCondBr(cond.value, target, add_block_next());
+		cond_branch_indirect(cond.value, op, addr);
 	}
 
 	void BIHZ(spu_opcode_t op) //
@@ -10859,8 +11334,7 @@ public:
 				const auto a = get_vr<s8[16]>(op.rt);
 				const auto cond = eval((bitcast<s16>(trunc<bool[16]>(a)) & 0x3000) == 0);
 				const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
-				const auto target = add_block_indirect(op, addr);
-				m_ir->CreateCondBr(cond.value, target, add_block_next());
+				cond_branch_indirect(cond.value, op, addr);
 				return true;
 			}
 
@@ -10873,8 +11347,7 @@ public:
 #endif
 		const auto cond = eval(extract(get_vr<u16[8]>(op.rt), 6) == 0);
 		const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
-		const auto target = add_block_indirect(op, addr);
-		m_ir->CreateCondBr(cond.value, target, add_block_next());
+		cond_branch_indirect(cond.value, op, addr);
 	}
 
 	void BIHNZ(spu_opcode_t op) //
@@ -10892,8 +11365,7 @@ public:
 				const auto a = get_vr<s8[16]>(op.rt);
 				const auto cond = eval((bitcast<s16>(trunc<bool[16]>(a)) & 0x3000) != 0);
 				const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
-				const auto target = add_block_indirect(op, addr);
-				m_ir->CreateCondBr(cond.value, target, add_block_next());
+				cond_branch_indirect(cond.value, op, addr);
 				return true;
 			}
 
@@ -10906,8 +11378,7 @@ public:
 #endif
 		const auto cond = eval(extract(get_vr<u16[8]>(op.rt), 6) != 0);
 		const auto addr = eval(extract(get_vr(op.ra), 3) & 0x3fffc);
-		const auto target = add_block_indirect(op, addr);
-		m_ir->CreateCondBr(cond.value, target, add_block_next());
+		cond_branch_indirect(cond.value, op, addr);
 	}
 
 	void BI(spu_opcode_t op) //
@@ -10928,9 +11399,45 @@ public:
 		{
 			// Interrupts-disable pattern
 			m_ir->CreateStore(m_ir->getFalse(), spu_ptr(&spu_thread::interrupts_enabled));
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(ARCH_ARM64))
+
+			// ARMSX3: SPU Inline Interrupt Idioms. The analyser leaves this single target for each idiom
+			// it takes in line with the setting on, and also, on or off, when the next instruction starts
+			// a block anyway; there stock code falls through unchecked. With the setting on, go on to the
+			// next instruction only when the register holds its address, and take the indirect branch
+			// otherwise: the analyser read the target off an immediate, and compiled code also runs where
+			// the same bytes turn up at another address (see BRA)
+			if (g_cfg.core.spu_inline_interrupt_idioms)
+			{
+				const auto exit = add_block_indirect(op, addr);
+				m_ir->CreateCondBr(m_ir->CreateICmpEQ(addr.value, get_pc(m_pos + 4)), add_block(spu_branch_target(m_pos, 1)), exit, m_md_likely);
+			}
+
+#endif
 			return;
 		}
 
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(ARCH_ARM64))
+		if (op.e && !op.d && tfound != m_targets.end() && tfound->second.size() == 2 && tfound->second[0] == spu_branch_target(m_pos, 1) &&
+			tfound->second[1] == SPU_LS_SIZE && g_cfg.core.spu_inline_interrupt_idioms && g_cfg.core.spu_block_size == spu_block_size_type::mega)
+		{
+			// ARMSX3: interrupts-enable pattern, with SPU Inline Interrupt Idioms on (with SPU Block Size
+			// Mega the analyser leaves these two targets only then; Giga leaves them as well). With no
+			// busy-checked event in the mask and no masked event pending (ch_events: mask in bits 32-63,
+			// count in bit 31), all exec_check_interrupts does is set the flag: do that here and go on
+			// to the next instruction. Anything else, or a register that does not hold the next address
+			// (as in the pattern above), takes the branch as with the setting off, call included, which
+			// sets the flag again
+			const auto events = m_ir->CreateLoad(get_type<u64>(), spu_ptr(&spu_thread::ch_events), true);
+			const auto quiet = m_ir->CreateICmpEQ(m_ir->CreateAnd(events, m_ir->getInt64(u64{SPU_EVENT_INTR_BUSY_CHECK} << 32 | u64{1} << 31)), m_ir->getInt64(0));
+			const auto here = m_ir->CreateICmpEQ(addr.value, get_pc(m_pos + 4));
+			m_ir->CreateStore(m_ir->getInt8(1), spu_ptr(&spu_thread::interrupts_enabled));
+			const auto exit = add_block_indirect(op, addr);
+			m_ir->CreateCondBr(m_ir->CreateAnd(quiet, here), add_block(spu_branch_target(m_pos, 1)), exit, m_md_likely);
+			return;
+		}
+
+#endif
 		if (!op.d && !op.e && tfound != m_targets.end() && tfound->second.size() > 1)
 		{
 			// Shift aligned address for switch
@@ -11388,6 +11895,19 @@ public:
 		return func;
 	}
 
+#if defined(__APPLE__) || defined(__ANDROID__)
+	// A host data address the cached object can carry: a relocatable global on ARM64 (Apple and Android)
+	llvm::Value* host_data_ptr(const char* name, const void* addr)
+	{
+#if (defined(__APPLE__) || defined(__ANDROID__)) && defined(ARCH_ARM64)
+		m_engine->updateGlobalMapping(name, reinterpret_cast<u64>(addr));
+		return m_module->getOrInsertGlobal(name, get_type<u8>());
+#else
+		return m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(addr)), get_type<u8*>());
+#endif
+	}
+
+#endif
 	static decltype(&spu_llvm_recompiler::UNK) decode(u32 op);
 };
 
@@ -11403,6 +11923,7 @@ decltype(&spu_llvm_recompiler::UNK) spu_llvm_recompiler::decode(u32 op)
 	return s_spu_llvm_decoder.decode(op);
 }
 
+#ifndef __APPLE__
 // Build stamp for the SPU object cache key, defined HERE because this is the file that generates
 // the code. The key already folded a stamp, but that one lived in SPUCommonRecompiler.cpp and so
 // only moved when THAT translation unit recompiled -- which an edit to the code generator does
@@ -11414,6 +11935,7 @@ const char* spu_llvm_codegen_build_stamp()
 	return __DATE__ " " __TIME__;
 }
 
+#endif
 #else
 
 std::unique_ptr<spu_recompiler_base> spu_recompiler_base::make_llvm_recompiler(u8 magn)

@@ -171,7 +171,7 @@ private fun xmbInGameColumns(controller: XmbController, game: GameInfo?): List<X
         key = "settings",
         title = fw("xmb_ingame", "msg_setting", "xmb.cat.settings"),
         icon = XmbIcon("xmb_ingame", "tex_sysconf", "⚙"),
-        items = xmbSettingsItems(InGameOverlay.settingsScope.value, InGameOverlay.currentSerial.value, game, inGame = true),
+        items = xmbSettingsItems(controller, InGameOverlay.settingsScope.value, InGameOverlay.currentSerial.value, game, inGame = true),
     )
 
     val resume = str("action.resume")
@@ -235,6 +235,7 @@ private fun xmbInGameColumns(controller: XmbController, game: GameInfo?): List<X
         // The pause menu's wrench tab: this title's config database entries, each switchable, and the fixes.
         add(xmbPauseNode(com.armsx2.ui.emulation.EmulationMenuTab.Fixes, "tex_security", "\ud83d\udd27"))
         add(xmbPauseNode(com.armsx2.ui.emulation.EmulationMenuTab.Controls, "tex_pd", "\ud83c\udfae"))
+        add(xmbVoiceChatNode())
         add(xmbCoreSettingsNode(InGameOverlay.settingsScope.value, InGameOverlay.currentSerial.value))
         add(xmbTrophiesNode(inGame = true))
         addAll(xmbStateNodes(controller))
@@ -265,7 +266,7 @@ private fun xmbDiscNode(swap: Boolean): XmbNode {
     val discN = str("disc.swap.discN")
     val pick = str("disc.swap.pickFile")
     val pickDesc = str("disc.swap.pickFile.desc")
-    val icon = XmbIcon("explore_category_game", "item_tex_disc_icon", "⏏")
+    val icon = XmbIcon("explore_category_game", "item_tex_disc_bd", "⏏")
     return XmbNode.Folder(if (swap) "ingame.swapDisc" else "ingame.changeDisc", title, icon, sub) {
         val playlist = com.armsx3.Rpcs3Bridge.discPlaylist()
         buildList {
@@ -372,6 +373,25 @@ private fun xmbGraphicsNode(): XmbNode {
     ) { collector.nodes }
 }
 
+/** In-game voice chat (upstream #19883), as the pause menu's Settings tab has it: see XmbVoiceChatPane. */
+@Composable
+private fun xmbVoiceChatNode(): XmbNode {
+    val (on, off) = xmbOnOff()
+    val icon = XmbIcon("xmb_ingame", "tex_friend", "\ud83d\udc65")
+    val collector = remember { XmbCollector(on, off, icon) }
+    return XmbNode.Folder(
+        key = "ingame.voiceChat",
+        title = str("voiceChat.title"),
+        icon = icon,
+        live = true,
+        host = {
+            androidx.compose.runtime.CompositionLocalProvider(LocalXmbCollector provides collector) {
+                com.armsx2.ui.emulation.XmbVoiceChatPane()
+            }
+        },
+    ) { collector.nodes }
+}
+
 /** A tab of the pause menu, composed for the XMB (see XmbPauseTab): the rows it shows, as lists. */
 @Composable
 private fun xmbPauseNode(tab: com.armsx2.ui.emulation.EmulationMenuTab, tex: String, glyph: String): XmbNode {
@@ -412,7 +432,8 @@ private fun xmbConfigDbNode(): XmbNode {
         @Suppress("UNUSED_EXPRESSION") revision.intValue
         if (serial == null || entries.isEmpty()) return@Folder listOf(XmbNode.Action("configdb.none", none, icon) {})
         val ignored = com.armsx2.config.ConfigDatabase.ignoredFor(serial)
-        val yours = com.armsx2.config.CoreSettingOverrides.load(com.armsx2.config.SettingsScope.Game, serial).keys
+        // Includes the frame-limit nodes while a Display FPS Cap is set: the core skips those too
+        val yours = com.armsx2.config.ConfigDatabase.ownedKeys(serial)
         entries.map { (path, value) ->
             val withheld = path in ignored || path in yours
             XmbNode.Setting(
@@ -424,7 +445,7 @@ private fun xmbConfigDbNode(): XmbNode {
                     if (applyThis) {
                         com.armsx2.config.CoreSettingOverrides.forget(com.armsx2.config.SettingsScope.Game, serial, path)
                     }
-                    val now = com.armsx2.config.CoreSettingOverrides.load(com.armsx2.config.SettingsScope.Game, serial).keys
+                    val now = com.armsx2.config.ConfigDatabase.ownedKeys(serial)
                     com.armsx2.config.ConfigDatabase.writeUserKeys(serial, now)
                     revision.intValue++
                 },

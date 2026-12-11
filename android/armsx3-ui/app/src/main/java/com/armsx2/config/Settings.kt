@@ -139,6 +139,9 @@ data class Ps3Settings(
     /** Lossless Scaling frame generation: 0 Off, 1 x2, 2 x3, 3 x4. Off unless the user has
      *  supplied shaders from their own copy -- nothing is bundled. */
     val frameGeneration: Int = 0,
+    /** ZeroFG frame generation: 0 Off, 1 x2, 2 x3, 3 x4 (its own device; while it is on, the one
+     *  above stays off). */
+    val zeroFg: Int = 0,
     // Default ON: 3.1p is the cheaper of the two shader families framegen ships, and on a mobile
     // GPU the full-quality path costs more than the frames it buys.
     val frameGenPerformance: Boolean = true,
@@ -151,6 +154,9 @@ data class Ps3Settings(
     val readColorBuffers: Boolean = false,
     val readDepthBuffer: Boolean = false,
     val strictRendering: Boolean = false,
+    // Fixes > Display Fixes. Off = the picture is drawn already turned for a screen mounted
+    // sideways (the core's swapchain pre-rotation); on hands the turning back to the system.
+    val disableSwapchainPrerotation: Boolean = false,
     val multithreadedRsx: Boolean = false,
     val disableZcull: Boolean = false,
     /**
@@ -242,6 +248,10 @@ data class Ps3Settings(
     /** Two-letter country code reported to PSN/RPCN. */
     val psnCountry: String = "us",
     val clansEnabled: Boolean = false,
+    /** In-game voice chat with other players over RPCN, in games that have it. Uses the microphone setting. */
+    val voiceChatEnabled: Boolean = false,
+    /** Our voice's loudness to the other players, 0..200 percent. */
+    val voiceChatMicVolume: Int = 100,
     /**
      * 0 = Accurate, 1 = Approximate, 2 = Relaxed, 3 = Inaccurate.
      *
@@ -672,6 +682,19 @@ data class Settings(
      *  centering (false), so the bottom is free for touch controls. Applied live via
      *  NativeApp.setPortraitRenderTop; only affects a portrait window. */
     val portraitRenderTop: Boolean = true,
+    /** Cardboard VR: the picture twice, side by side, for a phone in a VR headset (the ARMSX2
+     *  community asked for PPSSPP's mode). Size is each picture's width in % of its half of the
+     *  screen (20-100); spacing moves the two apart (+) or together (-) and vertical moves them up
+     *  (+) or down (-), each -100..100 of the room they have. Applied live via
+     *  NativeApp.setCardboardVr; drawn by the core's presenter (VKPresent.cpp, GLPresent.cpp). */
+    val cardboardVr: Boolean = false,
+    val cardboardVrSize: Int = 80,
+    val cardboardVrSpacing: Int = 0,
+    val cardboardVrVertical: Int = 0,
+    /** Vertical Stretch (ARMSX2's setting): the picture's height in percent of what fitting it to the
+     *  screen gives it, 10-300, 100 = none. Past the screen's edges the picture is cut. Applied live via
+     *  NativeApp.setVerticalStretch; drawn by the core's presenters (VKPresent.cpp, GLPresent.cpp). */
+    val stretchY: Int = 100,
     /** Auto Progressive Scan: hold Triangle+Cross on port 1 through the boot sequence, which is
      *  the real-console combo a number of PS2 titles probe to offer 480p progressive output
      *  (Tekken 4, several Criterion games). Purely a synthetic pad hold — no core setting — so it
@@ -896,6 +919,10 @@ data class Settings(
      *  because it lets a user flip between two tweaked presets without losing either set.
      *  No EmuCore key mirrors this — see applyTo. */
     val shaderChainParams: Map<String, Map<String, Float>> = emptyMap(),
+    /** RetroArch overlay artwork (OverlayRepo): the image drawn over the game, empty for none,
+     *  and how strongly, in percent. Settings like the shader chain, so a game can have its own. */
+    val overlayArt: String = "",
+    val overlayOpacity: Int = 100,
     /** EmuCore/GS/CASMode — GSCASMode: 0 Off / 1 Sharpen Only / 2 Sharpen + Resize. */
     /** Scaling Mode row: 0 Nearest, 1 Bilinear, 2 FSR. Bilinear because that is what the
      *  core has always actually used, and what RPCS3 itself defaults to. */
@@ -1179,6 +1206,7 @@ data class Settings(
         put("PS3/Video", "Disable Hardware Blending", "bool", (ps3.blendingMode == 1).toString())
         put("PS3/Video", "Disable Programmable Blending", "bool", (ps3.blendingMode == 2).toString())
         put("PS3/Video", "Frame Generation", "enum", ps3.frameGeneration.toString())
+        put("PS3/Video", "ZeroFG Frame Generation", "enum", ps3.zeroFg.coerceIn(0, 3).toString())
         put("PS3/Video", "Frame Generation Performance Mode", "bool", ps3.frameGenPerformance.toString())
         put("PS3/Video", "Frame Generation Flow Scale", "int", ps3.frameGenFlowScale.toString())
         put("PS3/Video", "Frame Generation Target Rate", "int", ps3.frameGenTargetRate.toString())
@@ -1190,6 +1218,7 @@ data class Settings(
         put("PS3/Video", "Read Color Buffers", "bool", ps3.readColorBuffers.toString())
         put("PS3/Video", "Read Depth Buffer", "bool", ps3.readDepthBuffer.toString())
         put("PS3/Video", "Strict Rendering Mode", "bool", ps3.strictRendering.toString())
+        put("PS3/Video", "Disable Swap Chain Pre-Rotation", "bool", ps3.disableSwapchainPrerotation.toString())
         put("PS3/Video", "Multithreaded RSX", "bool", ps3.multithreadedRsx.toString())
         put("PS3/Video", "Disable ZCull Occlusion Queries", "bool", ps3.disableZcull.toString())
         put("PS3/Video", "Relaxed ZCULL Sync", "bool", ps3.relaxedZcull.toString())
@@ -1224,6 +1253,8 @@ data class Settings(
         put("PS3/Net", "Derive MAC from PSID", "bool", ps3.deriveMacFromPsid.toString())
         put("PS3/Net", "PSN Country", "string", ps3.psnCountry)
         put("PS3/Net", "Clans Enabled", "bool", ps3.clansEnabled.toString())
+        put("PS3/Net", "Voice Chat Enabled", "bool", ps3.voiceChatEnabled.toString())
+        put("PS3/Audio", "Voice Chat Microphone Volume", "int", ps3.voiceChatMicVolume.coerceIn(0, 200).toString())
         put("PS3/System", "Enter button assignment", "enum", ps3.enterButtonAssign.toString())
         put("PS3/System", "Language", "enum", ps3.consoleLanguage.toString())
         put("PS3/System", "License Area", "enum", ps3.consoleRegion.toString())
@@ -1308,6 +1339,9 @@ data class Settings(
         // GS-thread global, applied live; no persisted EmuCore key needed.
         if (emitSink == null) NativeApp.setFrameSkip(frameSkip.coerceIn(0, 5))
         if (emitSink == null) NativeApp.setPortraitRenderTop(portraitRenderTop)
+        if (emitSink == null) NativeApp.setCardboardVr(cardboardVr, cardboardVrSize.coerceIn(20, 100),
+            cardboardVrSpacing.coerceIn(-100, 100), cardboardVrVertical.coerceIn(-100, 100))
+        if (emitSink == null) NativeApp.setVerticalStretch(stretchY.coerceIn(10, 300))
         // Audio (SPU2). Volume/mute are live native setters; the rest are written
         // to the base layer and applied on commit (SPU2 stream reconfigure).
         if (emitSink == null) NativeApp.setAudioVolume(audioVolume.coerceIn(0, 200))
@@ -1518,7 +1552,8 @@ data class Settings(
         // also sets is written and then immediately overwritten, with nothing on screen to say so.
         runCatching {
             val key = MainActivityRuntime.currentGame.value?.settingsKey
-            ConfigDatabase.writeUserKeys(key, CoreSettingOverrides.load(SettingsScope.Game, key).keys)
+            // Includes the frame-limit nodes while a Display FPS Cap is set (see ownedKeys, #278)
+            ConfigDatabase.writeUserKeys(key, ConfigDatabase.ownedKeys(key, fpsLimit))
         }
         NativeApp.commitSettings()
     }
@@ -2201,6 +2236,7 @@ data class Settings(
         put("ps3ShaderMode", ps3.shaderMode)
         put("ps3BlendingMode", ps3.blendingMode)
         put("ps3FrameGeneration", ps3.frameGeneration)
+        put("ps3ZeroFg", ps3.zeroFg)
         put("ps3FrameGenPerformance", ps3.frameGenPerformance)
         put("ps3FrameGenFlowScale", ps3.frameGenFlowScale)
         put("ps3FrameGenTargetRate", ps3.frameGenTargetRate)
@@ -2213,6 +2249,7 @@ data class Settings(
         put("ps3ReadColorBuffers", ps3.readColorBuffers)
         put("ps3ReadDepthBuffer", ps3.readDepthBuffer)
         put("ps3StrictRendering", ps3.strictRendering)
+        put("ps3DisableSwapchainPrerotation", ps3.disableSwapchainPrerotation)
         put("ps3MultithreadedRsx", ps3.multithreadedRsx)
         put("ps3DisableZcull", ps3.disableZcull)
         put("ps3RelaxedZcull", ps3.relaxedZcull)
@@ -2238,6 +2275,8 @@ data class Settings(
         put("ps3DeriveMacFromPsid", ps3.deriveMacFromPsid)
         put("ps3PsnCountry", ps3.psnCountry)
         put("ps3ClansEnabled", ps3.clansEnabled)
+        put("ps3VoiceChatEnabled", ps3.voiceChatEnabled)
+        put("ps3VoiceChatMicVolume", ps3.voiceChatMicVolume)
         put("ps3EnterButtonAssign", ps3.enterButtonAssign)
         put("ps3ConsoleLanguage", ps3.consoleLanguage)
         put("ps3ConsoleRegion", ps3.consoleRegion)
@@ -2309,6 +2348,11 @@ data class Settings(
         put("customDriverId", customDriverId)
         put("orientation", orientation)
         put("portraitRenderTop", portraitRenderTop)
+        put("cardboardVr", cardboardVr)
+        put("cardboardVrSize", cardboardVrSize)
+        put("cardboardVrSpacing", cardboardVrSpacing)
+        put("cardboardVrVertical", cardboardVrVertical)
+        put("stretchY", stretchY)
         put("autoProgressiveScan", autoProgressiveScan)
         put("affinityMode", affinityMode)
         put("framerateNtsc", framerateNtsc.toDouble())
@@ -2445,6 +2489,8 @@ data class Settings(
         put("shaderChainPreset", shaderChainPreset)
         put("shaderChainScale", shaderChainScale)
         put("shaderChainParams", shaderChainParamsToJson(shaderChainParams))
+        put("overlayArt", overlayArt)
+        put("overlayOpacity", overlayOpacity)
         put("casMode", casMode)
         put("sgsrSharpness", sgsrSharpness)
         put("casSharpness", casSharpness)
@@ -2574,6 +2620,7 @@ data class Settings(
                     shaderMode = json.optInt("ps3ShaderMode", def.ps3.shaderMode),
                     blendingMode = json.optInt("ps3BlendingMode", def.ps3.blendingMode),
                     frameGeneration = json.optInt("ps3FrameGeneration", def.ps3.frameGeneration),
+                    zeroFg = json.optInt("ps3ZeroFg", def.ps3.zeroFg),
                     frameGenPerformance = json.optBoolean("ps3FrameGenPerformance", def.ps3.frameGenPerformance),
                     frameGenFlowScale = json.optInt("ps3FrameGenFlowScale", def.ps3.frameGenFlowScale),
                     frameGenTargetRate = json.optInt("ps3FrameGenTargetRate", def.ps3.frameGenTargetRate),
@@ -2586,6 +2633,7 @@ data class Settings(
                     readColorBuffers = json.optBoolean("ps3ReadColorBuffers", def.ps3.readColorBuffers),
                     readDepthBuffer = json.optBoolean("ps3ReadDepthBuffer", def.ps3.readDepthBuffer),
                     strictRendering = json.optBoolean("ps3StrictRendering", def.ps3.strictRendering),
+                    disableSwapchainPrerotation = json.optBoolean("ps3DisableSwapchainPrerotation", def.ps3.disableSwapchainPrerotation),
                     multithreadedRsx = json.optBoolean("ps3MultithreadedRsx", def.ps3.multithreadedRsx),
                     disableZcull = json.optBoolean("ps3DisableZcull", def.ps3.disableZcull),
                     relaxedZcull = json.optBoolean("ps3RelaxedZcull", def.ps3.relaxedZcull),
@@ -2616,6 +2664,8 @@ data class Settings(
                     deriveMacFromPsid = json.optBoolean("ps3DeriveMacFromPsid", def.ps3.deriveMacFromPsid),
                     psnCountry = json.optString("ps3PsnCountry", def.ps3.psnCountry),
                     clansEnabled = json.optBoolean("ps3ClansEnabled", def.ps3.clansEnabled),
+                    voiceChatEnabled = json.optBoolean("ps3VoiceChatEnabled", def.ps3.voiceChatEnabled),
+                    voiceChatMicVolume = json.optInt("ps3VoiceChatMicVolume", def.ps3.voiceChatMicVolume).coerceIn(0, 200),
                     enterButtonAssign = json.optInt("ps3EnterButtonAssign", def.ps3.enterButtonAssign),
                     consoleLanguage = json.optInt("ps3ConsoleLanguage", def.ps3.consoleLanguage),
                     consoleRegion = json.optInt("ps3ConsoleRegion", def.ps3.consoleRegion),
@@ -2682,6 +2732,11 @@ data class Settings(
                 customDriverId = json.optString("customDriverId", def.customDriverId),
                 orientation = json.optInt("orientation", def.orientation),
                 portraitRenderTop = json.optBoolean("portraitRenderTop", def.portraitRenderTop),
+                cardboardVr = json.optBoolean("cardboardVr", def.cardboardVr),
+                cardboardVrSize = json.optInt("cardboardVrSize", def.cardboardVrSize).coerceIn(20, 100),
+                cardboardVrSpacing = json.optInt("cardboardVrSpacing", def.cardboardVrSpacing).coerceIn(-100, 100),
+                cardboardVrVertical = json.optInt("cardboardVrVertical", def.cardboardVrVertical).coerceIn(-100, 100),
+                stretchY = json.optInt("stretchY", def.stretchY).coerceIn(10, 300),
                 autoProgressiveScan = json.optBoolean("autoProgressiveScan", def.autoProgressiveScan),
                 affinityMode = json.optInt("affinityMode", def.affinityMode),
                 framerateNtsc = json.optDouble("framerateNtsc", def.framerateNtsc.toDouble()).toFloat(),
@@ -2829,6 +2884,8 @@ data class Settings(
                 shaderChainScale = json.optInt("shaderChainScale", def.shaderChainScale),
                 shaderChainParams = json.optJSONObject("shaderChainParams")
                     ?.let { shaderChainParamsFromJson(it) } ?: def.shaderChainParams,
+                overlayArt = json.optString("overlayArt", def.overlayArt),
+                overlayOpacity = json.optInt("overlayOpacity", def.overlayOpacity).coerceIn(5, 100),
                 casMode = json.optInt("casMode", def.casMode),
                 sgsrSharpness = json.optInt("sgsrSharpness", def.sgsrSharpness),
                 casSharpness = json.optInt("casSharpness", def.casSharpness),
@@ -2921,6 +2978,7 @@ data class Settings(
             if (current.ps3.shaderMode != base.ps3.shaderMode) j.put("ps3ShaderMode", current.ps3.shaderMode)
             if (current.ps3.blendingMode != base.ps3.blendingMode) j.put("ps3BlendingMode", current.ps3.blendingMode)
             if (current.ps3.frameGeneration != base.ps3.frameGeneration) j.put("ps3FrameGeneration", current.ps3.frameGeneration)
+            if (current.ps3.zeroFg != base.ps3.zeroFg) j.put("ps3ZeroFg", current.ps3.zeroFg)
             if (current.ps3.frameGenPerformance != base.ps3.frameGenPerformance) j.put("ps3FrameGenPerformance", current.ps3.frameGenPerformance)
             if (current.ps3.frameGenFlowScale != base.ps3.frameGenFlowScale) j.put("ps3FrameGenFlowScale", current.ps3.frameGenFlowScale)
             if (current.ps3.frameGenTargetRate != base.ps3.frameGenTargetRate) j.put("ps3FrameGenTargetRate", current.ps3.frameGenTargetRate)
@@ -2933,6 +2991,7 @@ data class Settings(
             if (current.ps3.readColorBuffers != base.ps3.readColorBuffers) j.put("ps3ReadColorBuffers", current.ps3.readColorBuffers)
             if (current.ps3.readDepthBuffer != base.ps3.readDepthBuffer) j.put("ps3ReadDepthBuffer", current.ps3.readDepthBuffer)
             if (current.ps3.strictRendering != base.ps3.strictRendering) j.put("ps3StrictRendering", current.ps3.strictRendering)
+            if (current.ps3.disableSwapchainPrerotation != base.ps3.disableSwapchainPrerotation) j.put("ps3DisableSwapchainPrerotation", current.ps3.disableSwapchainPrerotation)
             if (current.ps3.multithreadedRsx != base.ps3.multithreadedRsx) j.put("ps3MultithreadedRsx", current.ps3.multithreadedRsx)
             if (current.ps3.disableZcull != base.ps3.disableZcull) j.put("ps3DisableZcull", current.ps3.disableZcull)
             if (current.ps3.relaxedZcull != base.ps3.relaxedZcull) j.put("ps3RelaxedZcull", current.ps3.relaxedZcull)
@@ -2958,6 +3017,8 @@ data class Settings(
             if (current.ps3.deriveMacFromPsid != base.ps3.deriveMacFromPsid) j.put("ps3DeriveMacFromPsid", current.ps3.deriveMacFromPsid)
             if (current.ps3.psnCountry != base.ps3.psnCountry) j.put("ps3PsnCountry", current.ps3.psnCountry)
             if (current.ps3.clansEnabled != base.ps3.clansEnabled) j.put("ps3ClansEnabled", current.ps3.clansEnabled)
+            if (current.ps3.voiceChatEnabled != base.ps3.voiceChatEnabled) j.put("ps3VoiceChatEnabled", current.ps3.voiceChatEnabled)
+            if (current.ps3.voiceChatMicVolume != base.ps3.voiceChatMicVolume) j.put("ps3VoiceChatMicVolume", current.ps3.voiceChatMicVolume)
             if (current.ps3.enterButtonAssign != base.ps3.enterButtonAssign) j.put("ps3EnterButtonAssign", current.ps3.enterButtonAssign)
             if (current.ps3.consoleLanguage != base.ps3.consoleLanguage) j.put("ps3ConsoleLanguage", current.ps3.consoleLanguage)
             if (current.ps3.consoleRegion != base.ps3.consoleRegion) j.put("ps3ConsoleRegion", current.ps3.consoleRegion)
@@ -3023,6 +3084,11 @@ data class Settings(
             if (current.customDriverId != base.customDriverId) j.put("customDriverId", current.customDriverId)
             if (current.orientation != base.orientation) j.put("orientation", current.orientation)
             if (current.portraitRenderTop != base.portraitRenderTop) j.put("portraitRenderTop", current.portraitRenderTop)
+            if (current.cardboardVr != base.cardboardVr) j.put("cardboardVr", current.cardboardVr)
+            if (current.cardboardVrSize != base.cardboardVrSize) j.put("cardboardVrSize", current.cardboardVrSize)
+            if (current.cardboardVrSpacing != base.cardboardVrSpacing) j.put("cardboardVrSpacing", current.cardboardVrSpacing)
+            if (current.cardboardVrVertical != base.cardboardVrVertical) j.put("cardboardVrVertical", current.cardboardVrVertical)
+            if (current.stretchY != base.stretchY) j.put("stretchY", current.stretchY)
             if (current.autoProgressiveScan != base.autoProgressiveScan) j.put("autoProgressiveScan", current.autoProgressiveScan)
             if (current.affinityMode != base.affinityMode) j.put("affinityMode", current.affinityMode)
             if (current.framerateNtsc != base.framerateNtsc) j.put("framerateNtsc", current.framerateNtsc.toDouble())
@@ -3161,6 +3227,8 @@ data class Settings(
             if (current.shaderChainPreset   != base.shaderChainPreset)   j.put("shaderChainPreset", current.shaderChainPreset)
             if (current.shaderChainScale    != base.shaderChainScale)    j.put("shaderChainScale", current.shaderChainScale)
             if (current.shaderChainParams   != base.shaderChainParams)   j.put("shaderChainParams", shaderChainParamsToJson(current.shaderChainParams))
+            if (current.overlayArt          != base.overlayArt)          j.put("overlayArt", current.overlayArt)
+            if (current.overlayOpacity      != base.overlayOpacity)      j.put("overlayOpacity", current.overlayOpacity)
             if (current.casMode             != base.casMode)             j.put("casMode", current.casMode)
             if (current.sgsrSharpness       != base.sgsrSharpness)       j.put("sgsrSharpness", current.sgsrSharpness)
             if (current.casSharpness        != base.casSharpness)        j.put("casSharpness", current.casSharpness)
@@ -3244,6 +3312,7 @@ data class Settings(
                     shaderMode = if (overrides.has("ps3ShaderMode")) overrides.getInt("ps3ShaderMode") else base.ps3.shaderMode,
                     blendingMode = if (overrides.has("ps3BlendingMode")) overrides.getInt("ps3BlendingMode") else base.ps3.blendingMode,
                     frameGeneration = if (overrides.has("ps3FrameGeneration")) overrides.getInt("ps3FrameGeneration") else base.ps3.frameGeneration,
+                    zeroFg = if (overrides.has("ps3ZeroFg")) overrides.getInt("ps3ZeroFg") else base.ps3.zeroFg,
                     frameGenPerformance = if (overrides.has("ps3FrameGenPerformance")) overrides.getBoolean("ps3FrameGenPerformance") else base.ps3.frameGenPerformance,
                     frameGenFlowScale = if (overrides.has("ps3FrameGenFlowScale")) overrides.getInt("ps3FrameGenFlowScale") else base.ps3.frameGenFlowScale,
                     frameGenTargetRate = if (overrides.has("ps3FrameGenTargetRate")) overrides.getInt("ps3FrameGenTargetRate") else base.ps3.frameGenTargetRate,
@@ -3256,6 +3325,7 @@ data class Settings(
                     readColorBuffers = if (overrides.has("ps3ReadColorBuffers")) overrides.getBoolean("ps3ReadColorBuffers") else base.ps3.readColorBuffers,
                     readDepthBuffer = if (overrides.has("ps3ReadDepthBuffer")) overrides.getBoolean("ps3ReadDepthBuffer") else base.ps3.readDepthBuffer,
                     strictRendering = if (overrides.has("ps3StrictRendering")) overrides.getBoolean("ps3StrictRendering") else base.ps3.strictRendering,
+                    disableSwapchainPrerotation = if (overrides.has("ps3DisableSwapchainPrerotation")) overrides.getBoolean("ps3DisableSwapchainPrerotation") else base.ps3.disableSwapchainPrerotation,
                     multithreadedRsx = if (overrides.has("ps3MultithreadedRsx")) overrides.getBoolean("ps3MultithreadedRsx") else base.ps3.multithreadedRsx,
                     disableZcull = if (overrides.has("ps3DisableZcull")) overrides.getBoolean("ps3DisableZcull") else base.ps3.disableZcull,
                     relaxedZcull = if (overrides.has("ps3RelaxedZcull")) overrides.getBoolean("ps3RelaxedZcull") else base.ps3.relaxedZcull,
@@ -3285,6 +3355,8 @@ data class Settings(
                     deriveMacFromPsid = if (overrides.has("ps3DeriveMacFromPsid")) overrides.getBoolean("ps3DeriveMacFromPsid") else base.ps3.deriveMacFromPsid,
                     psnCountry = if (overrides.has("ps3PsnCountry")) overrides.getString("ps3PsnCountry") else base.ps3.psnCountry,
                     clansEnabled = if (overrides.has("ps3ClansEnabled")) overrides.getBoolean("ps3ClansEnabled") else base.ps3.clansEnabled,
+                    voiceChatEnabled = if (overrides.has("ps3VoiceChatEnabled")) overrides.getBoolean("ps3VoiceChatEnabled") else base.ps3.voiceChatEnabled,
+                    voiceChatMicVolume = if (overrides.has("ps3VoiceChatMicVolume")) overrides.getInt("ps3VoiceChatMicVolume") else base.ps3.voiceChatMicVolume,
                     enterButtonAssign = if (overrides.has("ps3EnterButtonAssign")) overrides.getInt("ps3EnterButtonAssign") else base.ps3.enterButtonAssign,
                     consoleLanguage = if (overrides.has("ps3ConsoleLanguage")) overrides.getInt("ps3ConsoleLanguage") else base.ps3.consoleLanguage,
                     consoleRegion = if (overrides.has("ps3ConsoleRegion")) overrides.getInt("ps3ConsoleRegion") else base.ps3.consoleRegion,
@@ -3351,6 +3423,11 @@ data class Settings(
             customDriverId = if (overrides.has("customDriverId")) overrides.getString("customDriverId") else base.customDriverId,
             orientation = if (overrides.has("orientation")) overrides.getInt("orientation") else base.orientation,
             portraitRenderTop = if (overrides.has("portraitRenderTop")) overrides.getBoolean("portraitRenderTop") else base.portraitRenderTop,
+            cardboardVr = if (overrides.has("cardboardVr")) overrides.getBoolean("cardboardVr") else base.cardboardVr,
+            cardboardVrSize = if (overrides.has("cardboardVrSize")) overrides.getInt("cardboardVrSize").coerceIn(20, 100) else base.cardboardVrSize,
+            cardboardVrSpacing = if (overrides.has("cardboardVrSpacing")) overrides.getInt("cardboardVrSpacing").coerceIn(-100, 100) else base.cardboardVrSpacing,
+            cardboardVrVertical = if (overrides.has("cardboardVrVertical")) overrides.getInt("cardboardVrVertical").coerceIn(-100, 100) else base.cardboardVrVertical,
+            stretchY = if (overrides.has("stretchY")) overrides.getInt("stretchY").coerceIn(10, 300) else base.stretchY,
             autoProgressiveScan = if (overrides.has("autoProgressiveScan")) overrides.getBoolean("autoProgressiveScan") else base.autoProgressiveScan,
             affinityMode = if (overrides.has("affinityMode")) overrides.getInt("affinityMode") else base.affinityMode,
             framerateNtsc = if (overrides.has("framerateNtsc")) overrides.getDouble("framerateNtsc").toFloat() else base.framerateNtsc,
@@ -3503,6 +3580,8 @@ data class Settings(
             shaderChainEnabled = if (overrides.has("shaderChainEnabled")) overrides.getBoolean("shaderChainEnabled") else base.shaderChainEnabled,
             shaderChainPreset = if (overrides.has("shaderChainPreset")) overrides.getString("shaderChainPreset") else base.shaderChainPreset,
             shaderChainScale = if (overrides.has("shaderChainScale")) overrides.getInt("shaderChainScale") else base.shaderChainScale,
+            overlayArt = if (overrides.has("overlayArt")) overrides.getString("overlayArt") else base.overlayArt,
+            overlayOpacity = if (overrides.has("overlayOpacity")) overrides.getInt("overlayOpacity").coerceIn(5, 100) else base.overlayOpacity,
             // Replaces the global map wholesale rather than merging per parameter: a
             // per-game tweak means "this game's chain looks like THIS", and merging would
             // let a later global edit leak into a game the user had already dialled in.

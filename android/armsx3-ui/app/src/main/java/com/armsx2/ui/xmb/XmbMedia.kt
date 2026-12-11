@@ -48,6 +48,12 @@ object XmbMedia {
             XmbMediaCache.dirFor(context, serial)?.let { return it }
             // A disc image keeps its media inside it: taken out once, into the cache.
             if (extract) XmbMediaCache.extract(context, game)?.let { return it }
+            // A disc image not read yet has no answer, rather than its update's folder. The XMB's
+            // first quick pass looks with extract = false and its second only reads the images that
+            // found no folder, so settling for the update here kept the disc's background, music and
+            // animated icon from ever being read: God of War III, an image with its update
+            // installed, showed the theme where its picture belongs.
+            else if (XmbMediaCache.unread(context, game)) return null
             // An installed title keeps its own. A disc game's installed update has a folder too,
             // usually without the disc's background and music, so it comes after the disc's.
             Ps3Sfo.installDir(serial)?.takeIf { d -> MEDIA.any { File(d, it).isFile } || File(d, "ICON0.PNG").isFile }?.let { return it }
@@ -74,8 +80,11 @@ object XmbMedia {
         else -> null
     }
 
-    fun icon0(game: GameInfo, dir: File?): Any? =
-        game.discIconFile ?: dir?.let { File(it, "ICON0.PNG") }?.takeIf { it.isFile } ?: game.coverModel
+    fun icon0(game: GameInfo, dir: File?): Any? = icon0File(game, dir) ?: game.coverModel
+
+    /** [icon0] from disk only: no cover address, which follows the Cover Source and so is read when drawn. */
+    fun icon0File(game: GameInfo, dir: File?): File? =
+        game.discIconFile ?: dir?.let { File(it, "ICON0.PNG") }?.takeIf { it.isFile }
 
     fun pic1(dir: File?): File? = dir?.let { File(it, "PIC1.PNG") }?.takeIf { it.isFile }
     fun pic0(dir: File?): File? = dir?.let { File(it, "PIC0.PNG") }?.takeIf { it.isFile }
@@ -135,6 +144,13 @@ object XmbMediaCache {
     fun dirFor(context: Context, serial: String): File? =
         File(root(context), serial).takeIf { File(it, "PIC1.PNG").isFile || File(it, "SND0.AT3").isFile || File(it, "ICON1.PAM").isFile }
 
+    /** True for a disc image whose media has not been read yet: no cache entry, nor a note that it has none. */
+    fun unread(context: Context, game: GameInfo): Boolean {
+        val serial = game.serial?.takeIf { it.isNotBlank() } ?: return false
+        if (game.extension.uppercase() !in IMAGES) return false
+        return dirFor(context, serial) == null && !File(root(context), "$serial.none").isFile
+    }
+
     /** [game]'s media out of its disc image, into the cache; null when it has none. IO thread. */
     fun extract(context: Context, game: GameInfo): File? {
         val serial = game.serial?.takeIf { it.isNotBlank() } ?: return null
@@ -175,7 +191,12 @@ object XmbMediaCache {
 @Composable
 fun XmbGameBackdrop(node: XmbNode?) {
     val game = (node as? XmbNode.Game)?.takeIf { XmbMode.gameBackgrounds.value }
-    val pic1 by produceState<File?>(null, game?.key) {
+    // Keyed on the media folder too: the game nodes are built before the media lookup finishes
+    // and built again, same key, once it has. Keyed on the game alone, the game focused at
+    // startup looked before its folder was known, found nothing, and showed the wave until the
+    // cursor left and came back, while its SND0 (looked up again when the boot animation ends)
+    // played. Same for the music and ICON1 below.
+    val pic1 by produceState<File?>(null, game?.key, game?.mediaDir) {
         value = withContext(Dispatchers.IO) { XmbMedia.pic1(game?.mediaDir) }
     }
     Crossfade(targetState = pic1, animationSpec = tween(700), label = "xmb-pic1") { file ->
@@ -204,8 +225,11 @@ fun XmbSnd0Preview(controller: XmbController) {
     val lifecycleState by lifecycle.currentStateAsState()
     val resumed = lifecycleState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
     val node = controller.rootNode() as? XmbNode.Game
-    val quiet = controller.busy || controller.levels.isNotEmpty() || XmbMode.booting.value || !resumed || !XmbMode.gameMusic.value
-    androidx.compose.runtime.LaunchedEffect(node?.key, quiet) {
+    // Songs picked in the Music column are the user's music: a game's preview does not cut in on them
+    // (once they are paused, it may).
+    val listening = com.armsx2.LibraryMusic.listening() && !com.armsx2.LibraryMusic.userPaused.value
+    val quiet = controller.busy || controller.levels.isNotEmpty() || XmbMode.booting.value || !resumed || !XmbMode.gameMusic.value || listening
+    androidx.compose.runtime.LaunchedEffect(node?.key, node?.mediaDir, quiet) {
         if (node == null || quiet) return@LaunchedEffect
         // SND0, or failing that the animated icon's own sound, which starts with the icon.
         val snd0 = withContext(Dispatchers.IO) { XmbMedia.snd0(node.mediaDir) }
@@ -220,6 +244,8 @@ fun XmbSnd0Preview(controller: XmbController) {
         // front, the game's music starts over.
         while (true) {
             lifecycle.currentStateFlow.first { it.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) }
+            // Waking, the Store's jingle plays out first; the app may have left again by its end
+            if (XmbBootMusic.awaitJingle()) continue
             val player = runCatching {
                 android.media.MediaPlayer().apply {
                     setAudioAttributes(
@@ -234,7 +260,8 @@ fun XmbSnd0Preview(controller: XmbController) {
                     prepare()
                 }
             }.getOrNull() ?: return@LaunchedEffect
-            com.armsx2.LibraryMusic.pause()
+            // Held, not just paused: the boot music's fade-in and onResume would start it again.
+            com.armsx2.LibraryMusic.startPreview()
             try {
                 player.start()
                 kotlinx.coroutines.coroutineScope {
@@ -253,7 +280,7 @@ fun XmbSnd0Preview(controller: XmbController) {
                 runCatching { player.stop() }
                 player.release()
                 // Nothing while the app is away: LibraryMusic waits for onResume.
-                com.armsx2.LibraryMusic.resume()
+                com.armsx2.LibraryMusic.endPreview()
             }
         }
     }

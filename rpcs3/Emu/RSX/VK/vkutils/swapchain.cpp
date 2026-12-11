@@ -1,5 +1,10 @@
 #include "stdafx.h"
 #include "swapchain.h"
+#ifdef __APPLE__
+#include "../VKHelpers.h"
+// Forward-declared rather than including Emu/RSX/RSXThread.h, as vkutils/shared.cpp does.
+namespace rsx { void request_device_lost_shutdown(const char* reason); }
+#endif
 #include "Emu/system_config.h"
 
 namespace vk
@@ -156,8 +161,86 @@ namespace vk
 				_vkDestroySwapchainKHR(pdev, m_vk_swapchain, nullptr);
 			}
 
+			release_offscreen_images();
 			dev.destroy();
 		}
+	}
+
+	void swapchain_WSI::release_offscreen_images()
+	{
+		if (m_offscreen_images.empty())
+		{
+			return;
+		}
+
+		// swapchain_images only borrows their handles.
+		swapchain_images.clear();
+		m_offscreen_images.clear();
+		m_offscreen_in_use.clear();
+	}
+
+	// Offscreen mode: see swapchain_WSI::set_offscreen. The caller has drained the device.
+	bool swapchain_WSI::init_offscreen()
+	{
+		if (m_width == 0 || m_height == 0)
+		{
+			return false;
+		}
+
+		// The surface stays, the VkSwapchainKHR on it goes: ZeroFG's presenter makes its own.
+		if (m_vk_swapchain)
+		{
+			_vkDestroySwapchainKHR(dev, m_vk_swapchain, nullptr);
+			m_vk_swapchain = nullptr;
+		}
+
+		swapchain_images.clear();
+		m_offscreen_images.clear();
+
+		// Same count a mailbox swapchain asks for; frame contexts are sized from it.
+		constexpr u32 image_count = 3;
+
+		for (u32 i = 0; i < image_count; ++i)
+		{
+			m_offscreen_images.push_back(std::make_unique<image>(dev, dev.get_memory_mapping().device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+				VK_IMAGE_TYPE_2D, m_surface_format, m_width, m_height, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL,
+				VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+				0, VMM_ALLOCATION_POOL_SWAPCHAIN));
+
+			swapchain_image_WSI wsi_image;
+			wsi_image.value = m_offscreen_images.back()->value;
+			swapchain_images.push_back(wsi_image);
+		}
+
+		m_offscreen_in_use.assign(image_count, false);
+		g_swapchain_transfer_src = true;
+
+		// Whatever the surface says now is what these images are built "for": nothing is turned.
+		m_built_for_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+
+		rsx_log.notice("Swapchain: offscreen (ZeroFG presents), %u images of %ux%u.", image_count, m_width, m_height);
+		return true;
+	}
+
+	VkResult swapchain_WSI::acquire_next_swapchain_image(VkSemaphore semaphore, u64 timeout, u32* result, VkFence fence)
+	{
+		if (!m_offscreen)
+		{
+			return vkAcquireNextImageKHR(dev, m_vk_swapchain, timeout, semaphore, fence, result);
+		}
+
+		for (u32 i = 0; i < m_offscreen_in_use.size(); ++i)
+		{
+			if (!m_offscreen_in_use[i])
+			{
+				m_offscreen_in_use[i] = true;
+				*result = i;
+				return VK_SUCCESS;
+			}
+		}
+
+		return VK_NOT_READY;
 	}
 
 	std::pair<VkSurfaceCapabilitiesKHR, bool> swapchain_WSI::init_surface_capabilities()
@@ -230,6 +313,16 @@ namespace vk
 		}
 
 		m_surface_is_lost = false;
+		m_pre_rotation = 0;
+
+		if (m_offscreen)
+		{
+			return init_offscreen();
+		}
+
+		// Back from offscreen: the ring of plain images goes, and a real swapchain is built on the
+		// kept surface below (m_vk_swapchain is null there, so there is nothing to retire).
+		release_offscreen_images();
 
 		VkSwapchainKHR old_swapchain = m_vk_swapchain;
 		vk::physical_device& gpu = const_cast<vk::physical_device&>(dev.gpu());
@@ -306,7 +399,7 @@ namespace vk
 		// the camera moves.
 		//
 		// ARMSX2 forces FIFO for the same reason at the same point (VKSwapChain::SelectPresentMode).
-		if (g_cfg.video.frame_generation != frame_generation_mode::off &&
+		if (lsfg_wanted() &&
 			g_cfg.video.vsync != vsync_mode::full)
 		{
 			rsx_log.warning("Frame generation is enabled; using FIFO presentation so interpolated "
@@ -363,7 +456,7 @@ namespace vk
 		// ARMSX2 gates its own pipelined path on the chain having at least four images for the
 		// same reason.
 		const u32 extra_for_framegen =
-			g_cfg.video.frame_generation != frame_generation_mode::off ? 2u : 0u;
+			lsfg_wanted() ? 2u : 0u;
 
 		if (surface_descriptors.maxImageCount > 0)
 		{
@@ -383,23 +476,73 @@ namespace vk
 			surface_descriptors.minImageCount, surface_descriptors.maxImageCount,
 			extra_for_framegen ? ", deeper for frame generation" : "");
 
+		// Pre-rotation.
+		//
+		// Upstream declares IDENTITY whenever the surface supports it, which on a rotated surface
+		// hands the turning of every frame to the presentation engine. On Android that is
+		// SurfaceFlinger, and where the display hardware cannot turn a linear buffer it composes the
+		// game layer on the GPU instead: bmd measured 16-17% of an RG 55G1's GPU for it in ARMSX2,
+		// which pre-rotates since 2.9.1. Phones in landscape and the Odin 3 (a portrait panel) are
+		// all rotated surfaces, and the presents of such a swapchain come back SUBOPTIMAL for as long
+		// as it lives.
+		//
+		// So when the surface reports a 90 or 180 degree turn, the images are created turned
+		// (preTransform = currentTransform, axes swapped for a quarter turn), and VKGSRender::flip
+		// turns the finished frame into them as its last pass. m_width/m_height stay the window's
+		// shape: the frame is still laid out and assembled in it. A 270 degree turn is left to the
+		// compositor, as PPSSPP leaves it (its issue 15773: corruption on some devices), and so is a
+		// turn the surface's image size limits refuse, and everything when the user turned it off.
+		m_built_for_transform = surface_descriptors.currentTransform;
+
 		VkSurfaceTransformFlagBitsKHR pre_transform = surface_descriptors.currentTransform;
 		if (surface_descriptors.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
 			pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 
-		// Declaring IDENTITY when the surface is actually rotated hands the rotation to the
-		// compositor, which on Android can mean a full screen pass per frame and images held
-		// longer before they are released back for acquire. That would show up as time in
-		// check_present_status waiting on acquire_next_swapchain_image, which is where 30% of
-		// this game's frame currently goes.
-		//
-		// Logged rather than changed: matching currentTransform means applying the rotation
-		// ourselves across both the blit and the overlay pass, and it is only worth doing if
-		// the two actually differ here.
-		if (pre_transform != surface_descriptors.currentTransform)
+		const u32 surface_turns =
+			surface_descriptors.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ? 1u :
+			surface_descriptors.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR ? 2u : 0u;
+
+		// Not while frame generation runs. A turned swapchain made frame generation hand the screen a
+		// 1080x1920 turned image and copy its generated frames into the swapchain unchanged, with its
+		// game-resolution path off: on the Odin 3, held the usual way (a 90 degree turn), Spider-Man:
+		// Web of Shadows with x2 fell from 30 fps to 18-21 and as low as 12, and the performance overlay
+		// flickered. The same session at a 270 degree turn, which is left to the compositor, held 30
+		// with the overlay steady (11-05). With frame generation on, the compositor turns the frame, as
+		// it did before pre-rotation; the swapchain is rebuilt when frame generation is switched.
+		const bool framegen_on = lsfg_wanted();
+
+		if (surface_turns && !g_cfg.video.disable_swapchain_prerotation && !framegen_on &&
+			(surface_descriptors.supportedTransforms & surface_descriptors.currentTransform))
 		{
-			rsx_log.notice("Swapchain: surface currentTransform=0x%x, overriding with IDENTITY (0x%x). Compositor will rotate.",
-				static_cast<u32>(surface_descriptors.currentTransform), static_cast<u32>(pre_transform));
+			const u32 image_w = (surface_turns & 1) ? m_height : m_width;
+			const u32 image_h = (surface_turns & 1) ? m_width : m_height;
+
+			if (image_w >= surface_descriptors.minImageExtent.width && image_w <= surface_descriptors.maxImageExtent.width &&
+				image_h >= surface_descriptors.minImageExtent.height && image_h <= surface_descriptors.maxImageExtent.height)
+			{
+				m_pre_rotation = surface_turns;
+				pre_transform = surface_descriptors.currentTransform;
+			}
+			else
+			{
+				rsx_log.warning("Swapchain: the surface is turned, but %ux%u images are outside %ux%u..%ux%u; leaving the turn to the compositor.",
+					image_w, image_h, surface_descriptors.minImageExtent.width, surface_descriptors.minImageExtent.height,
+					surface_descriptors.maxImageExtent.width, surface_descriptors.maxImageExtent.height);
+			}
+		}
+
+		if (m_pre_rotation)
+		{
+			rsx_log.notice("Swapchain: pre-rotated %u degrees to the surface's currentTransform=0x%x; images are %ux%u for a %ux%u window.",
+				m_pre_rotation * 90, static_cast<u32>(surface_descriptors.currentTransform),
+				get_image_width(), get_image_height(), m_width, m_height);
+		}
+		else if (pre_transform != surface_descriptors.currentTransform)
+		{
+			rsx_log.notice("Swapchain: surface currentTransform=0x%x, overriding with IDENTITY (0x%x). Compositor will rotate%s.",
+				static_cast<u32>(surface_descriptors.currentTransform), static_cast<u32>(pre_transform),
+				g_cfg.video.disable_swapchain_prerotation ? " (pre-rotation is off in Fixes)" :
+				framegen_on && surface_turns ? " (no pre-rotation while frame generation runs)" : "");
 		}
 		else
 		{
@@ -425,12 +568,18 @@ namespace vk
 		// Requested only where the surface offers it, since TRANSFER_SRC is not guaranteed on
 		// Android surfaces. Where it is missing, frame generation captures nothing valid, which
 		// is a better failure than an invalid one.
-		if (g_cfg.video.frame_generation != frame_generation_mode::off &&
+		//
+		// ZeroFG too: it takes the composited frame from this swapchain's image while the renderer still
+		// presents (it counts the game's frames and qualifies its cadence before it takes the window),
+		// and from the offscreen images after.
+		const bool wants_transfer_src = lsfg_wanted() || zerofg_wanted();
+
+		if (wants_transfer_src &&
 			(surface_descriptors.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
 		{
 			swap_info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 		}
-		else if (g_cfg.video.frame_generation != frame_generation_mode::off)
+		else if (wants_transfer_src)
 		{
 			rsx_log.warning("Swapchain: surface does not support TRANSFER_SRC; frame generation"
 				" cannot read presented frames on this surface.");
@@ -510,8 +659,8 @@ namespace vk
 		swap_info.oldSwapchain = old_swapchain;
 		swap_info.clipped = true;
 
-		swap_info.imageExtent.width = std::max(m_width, surface_descriptors.minImageExtent.width);
-		swap_info.imageExtent.height = std::max(m_height, surface_descriptors.minImageExtent.height);
+		swap_info.imageExtent.width = std::max(get_image_width(), surface_descriptors.minImageExtent.width);
+		swap_info.imageExtent.height = std::max(get_image_height(), surface_descriptors.minImageExtent.height);
 
 #ifdef _WIN32
 		VkSurfaceFullScreenExclusiveInfoEXT full_screen_exclusive_info = {};
@@ -530,7 +679,14 @@ namespace vk
 		rsx_log.notice("Swapchain: requesting full screen exclusive mode %d.", static_cast<int>(full_screen_exclusive_info.fullScreenExclusive));
 #endif
 
-		_vkCreateSwapchainKHR(dev, &swap_info, nullptr, &m_vk_swapchain);
+#ifdef __APPLE__
+		const VkResult create_result = _vkCreateSwapchainKHR(dev, &swap_info, nullptr, &m_vk_swapchain);
+
+		// MoltenVK can fail without writing the handle, so clear it before the old swapchain is destroyed.
+		if (create_result != VK_SUCCESS)
+		{
+			m_vk_swapchain = VK_NULL_HANDLE;
+		}
 
 		if (old_swapchain)
 		{
@@ -539,15 +695,101 @@ namespace vk
 				swapchain_images.clear();
 			}
 
+			// Retired by the create call whether it succeeded or not, and ours to destroy either way.
 			_vkDestroySwapchainKHR(dev, old_swapchain, nullptr);
 		}
 
+		if (create_result != VK_SUCCESS)
+		{
+			rsx_log.error("Swapchain: vkCreateSwapchainKHR failed with VkResult %d. The retired swapchain was destroyed and no new one exists.", static_cast<s32>(create_result));
+
+			// The caller rebuilds the surface from the next live window when this is set.
+			if (create_result == VK_ERROR_SURFACE_LOST_KHR)
+			{
+				m_surface_is_lost = true;
+			}
+
+			if (create_result == VK_ERROR_DEVICE_LOST)
+			{
+				rsx::request_device_lost_shutdown("creating a swapchain");
+			}
+
+			return false;
+		}
+
+#else
+		// Into a local, and checked. The result used to be ignored and the handle written straight
+		// into m_vk_swapchain, which a failed create leaves as it was: the OLD swapchain, destroyed
+		// a few lines down. On Android the window can go while this runs. Leaving the app with a game
+		// up destroys it, and the renderer rebuilds the swapchain at that moment; the loader's
+		// dequeueBuffer then fails with ENODEV and the create with VK_ERROR_SURFACE_LOST_KHR. The
+		// dead handle was read for its images ("getting images for non-active swapchain" in
+		// logcat), and on returning to the app the surface rebuild destroyed it a second time:
+		// scudo "corrupted chunk header" inside vkDestroySwapchainKHR, SIGABRT on rsx::thread
+		// (Odin 3, Super Mario 64 with frame generation, 11-05).
+		VkSwapchainKHR new_swapchain = VK_NULL_HANDLE;
+		const VkResult create_result = _vkCreateSwapchainKHR(dev, &swap_info, nullptr, &new_swapchain);
+
+		if (old_swapchain)
+		{
+			if (!swapchain_images.empty())
+			{
+				swapchain_images.clear();
+			}
+
+			// Retired by the create call whether it succeeded or not, and ours to destroy either way.
+			_vkDestroySwapchainKHR(dev, old_swapchain, nullptr);
+		}
+
+		if (create_result != VK_SUCCESS)
+		{
+			m_vk_swapchain = VK_NULL_HANDLE;
+
+			// The caller rebuilds the surface from the next live window when this is set.
+			if (create_result == VK_ERROR_SURFACE_LOST_KHR)
+			{
+				m_surface_is_lost = true;
+			}
+
+			rsx_log.warning("Swapchain: vkCreateSwapchainKHR failed (%d); it will be retried.", static_cast<s32>(create_result));
+			return false;
+		}
+
+		m_vk_swapchain = new_swapchain;
+#endif
 		init_swapchain_images(dev);
 		return true;
 	}
 
+	bool swapchain_WSI::surface_rotation_changed()
+	{
+		VkSurfaceCapabilitiesKHR caps = {};
+
+		if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dev.gpu(), m_surface, &caps) != VK_SUCCESS)
+		{
+			return false;
+		}
+
+		// Against what the surface asked for when this swapchain was built, not against
+		// m_pre_rotation: a turn that was not applied (270, or switched off) would otherwise read as
+		// a change on every frame.
+		return caps.currentTransform != m_built_for_transform;
+	}
+
 	VkResult swapchain_WSI::present(VkSemaphore semaphore, u32 image)
 	{
+		if (m_offscreen)
+		{
+			// Nothing to present: ZeroFG already copied the frame out in the command buffer. The frame
+			// was submitted without semaphores, so there is none to wait on.
+			if (image < m_offscreen_in_use.size())
+			{
+				m_offscreen_in_use[image] = false;
+			}
+
+			return VK_SUCCESS;
+		}
+
 		VkPresentInfoKHR present = {};
 		present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
 		present.pNext = nullptr;
@@ -561,6 +803,9 @@ namespace vk
 			present.pWaitSemaphores = &semaphore;
 		}
 
+#ifdef __APPLE__
+		wait_while_gpu_work_refused();
+#endif
 		return _vkQueuePresentKHR(dev.get_present_queue(), &present);
 	}
 }

@@ -17,6 +17,9 @@
 #include "util/asm.hpp"
 #include "util/simd.hpp"
 #include "util/serialization.hpp"
+#ifdef __APPLE__
+#include "ios_vm_layout.h"
+#endif
 
 #include <thread>
 
@@ -54,6 +57,15 @@ namespace vm
 		fmt::throw_exception("Failed to reserve vm memory");
 	}
 
+#ifdef __APPLE__
+	// The layout can omit the hook reservation, which leaves g_hook_addr null.
+	const vm_layout& s_vm_layout = vm_layout_for_this_platform();
+	u8* const g_base_addr = memory_reserve_4GiB(reinterpret_cast<void*>(0x2'0000'0000), s_vm_layout.base_size, true);
+	u8* const g_sudo_addr = g_base_addr + 0x1'0000'0000;
+	u8* const g_exec_addr = memory_reserve_4GiB(g_sudo_addr, s_vm_layout.exec_size);
+	u8* const g_hook_addr = s_vm_layout.hook_size ? memory_reserve_4GiB(g_exec_addr, s_vm_layout.hook_size) : nullptr;
+	u8* const g_stat_addr = memory_reserve_4GiB(g_hook_addr ? g_hook_addr : g_exec_addr, s_vm_layout.stat_size);
+#else
 	// Emulated virtual memory
 	u8* const g_base_addr = memory_reserve_4GiB(reinterpret_cast<void*>(0x2'0000'0000), 0x2'0000'0000, true);
 
@@ -68,12 +80,18 @@ namespace vm
 
 	// Stats for debugging
 	u8* const g_stat_addr = memory_reserve_4GiB(g_hook_addr);
+#endif
 
 	// For SPU
 	u8* const g_free_addr = g_stat_addr + 0x1'0000'0000;
 
 	// Reservation stats
+#ifdef __APPLE__
+	alignas(4096) u8 g_reservations[rsrv_table_size]{0};
+	static_assert(sizeof(g_reservations) == rsrv_table_size);
+#else
 	alignas(4096) u8 g_reservations[65536 / 128 * 64]{0};
+#endif
 
 	// Pointers to shared memory mirror or zeros for "normal" memory
 	alignas(4096) atomic_t<u64> g_shmem[65536]{0};
@@ -228,7 +246,11 @@ namespace vm
 
 			if (!busy) [[likely]]
 			{
+#ifdef __APPLE__
+				if (begin >= RAW_SPU_BASE_ADDR || vm::check_addr(begin, vm::page_readable, size)) [[likely]]
+#else
 				if (vm::check_addr(begin, vm::page_readable, size)) [[likely]]
+#endif
 				{
 					break;
 				}
@@ -520,6 +542,10 @@ namespace vm
 			std::atomic<u64> max_detail{0}; // PPU id << 32 | its PC when it parked
 			std::atomic<u32> max_pc0{0};    // and its PC when the wait was first clocked
 			std::atomic<u64> last_report{0};
+			std::atomic<u64> boosted{0};       // long waits whose PPU got the boost
+			std::atomic<u64> boost_skipped{0}; // long waits whose PPU was not at nice 0, so kept its own
+			std::atomic<s32> skipped_nice{0};  // the nice such a PPU was at, the last time
+			std::atomic<u64> slept{0};         // long waits that reached wlock_sleep
 		};
 
 		wlock_wait_stats g_wlock_stats;
@@ -605,6 +631,30 @@ namespace vm
 			return on;
 		}
 
+		// How far into a long wait the waiter starts blocking instead of yielding (wlock_sleep).
+		constexpr u64 k_wlock_sleep_after_ns = 100'000;
+
+		// The case wlock_yield cannot reach. sched_yield hands the core only to a thread of the
+		// waiter's own scheduling class, and a phone's game mode can lift the SPU threads above the
+		// PPU they wait on. OnePlus 12, LittleBigPlanet 2, Game Space on against off in the same
+		// scene: the waited-on PPU queued for a CPU 94-99% of every long wait against 55-92%, the
+		// waits added up to 300-900 ms a second against 50-260, and the game ran at 18 fps against
+		// 30, with the same cores allowed, the same clock limits and the same cpuset both ways. A
+		// blocked waiter leaves its core to whatever is queued there, whatever its class, so past
+		// k_wlock_sleep_after_ns the waiter sleeps 20 us a check (about 50 us with Android's default
+		// timer slack) instead. A shorter wait never sleeps, and the boost and the yield before it
+		// are unchanged. ARMSX3_WLOCK_SLEEP=0 turns it off, for an A/B.
+		bool wlock_sleep()
+		{
+			static const bool on = []
+			{
+				const char* value = std::getenv("ARMSX3_WLOCK_SLEEP");
+				return !(value && value[0] == '0');
+			}();
+
+			return on;
+		}
+
 		void report_long_waits(u64 now)
 		{
 			u64 last = g_wlock_stats.last_report.load(std::memory_order_relaxed);
@@ -630,6 +680,10 @@ namespace vm
 			const u64 max = g_wlock_stats.max_ns.exchange(0, std::memory_order_relaxed);
 			const u64 detail = g_wlock_stats.max_detail.load(std::memory_order_relaxed);
 			const u32 pc0 = g_wlock_stats.max_pc0.load(std::memory_order_relaxed);
+			const u64 boosted = g_wlock_stats.boosted.exchange(0, std::memory_order_relaxed);
+			const u64 boost_skipped = g_wlock_stats.boost_skipped.exchange(0, std::memory_order_relaxed);
+			const s32 skipped_nice = g_wlock_stats.skipped_nice.load(std::memory_order_relaxed);
+			const u64 slept = g_wlock_stats.slept.exchange(0, std::memory_order_relaxed);
 
 			// The first call only opens the window.
 			if (!last)
@@ -642,13 +696,25 @@ namespace vm
 			const f64 ran_pct = sampled ? 100. * ran / sampled : 0.;
 			const f64 queued_pct = sampled ? 100. * queued / sampled : 0.;
 
+			// The boost and sleep counts say what the treatments did: a boost is skipped when the PPU
+			// was not at nice 0 (its own priority, or one the system gave it), and a wait that slept
+			// went past k_wlock_sleep_after_ns.
+			std::string skipped_at;
+
+			if (boost_skipped)
+			{
+				skipped_at = fmt::format(", last at nice %d", skipped_nice);
+			}
+
 			vm_log.notice("writer_lock: %u long PPU waits in %.1fs (~%u barriers), %.2f ms in all, longest %.2f ms"
 				" (PPU 0x%x, pc 0x%x -> 0x%x). Sampled %.2f ms: the waited-on PPU ran %.0f%%, queued for a CPU %.0f%%, slept %.0f%%."
-				" Boost %s, yield %s, after %u spins.",
+				" Boost %s (%u given, %u skipped%s), yield %s, sleep %s (%u waits past %u us), after %u spins.",
 				waits, (now - last) / 1e9, barriers, total_ms, max / 1e6,
 				static_cast<u32>(detail >> 32), pc0, static_cast<u32>(detail),
 				sampled_ms, ran_pct, queued_pct, sampled ? std::max(0., 100. - ran_pct - queued_pct) : 0.,
-				wlock_boost() ? "on" : "off", wlock_yield() ? "on" : "off", wlock_after_spins());
+				wlock_boost() ? "on" : "off", boosted, boost_skipped, skipped_at,
+				wlock_yield() ? "on" : "off", wlock_sleep() ? "on" : "off", slept, k_wlock_sleep_after_ns / 1000,
+				wlock_after_spins());
 
 			// Which SPU loops the barriers come from, every fifth report. Aims the PUTLLC16 whitelist:
 			// it is keyed by loop, and a loop that never reaches the barrier is not worth admitting.
@@ -664,10 +730,26 @@ namespace vm
 			}
 		}
 
-		void note_long_wait(const cpu_thread& ppu, u64 t0, u32 tid, bool sched0, u64 run0, u64 queued0, u32 pc0)
+		void note_long_wait(const cpu_thread& ppu, u64 t0, u32 tid, bool sched0, u64 run0, u64 queued0, u32 pc0,
+			bool boosted, bool boost_skipped, bool slept)
 		{
 			const u64 t1 = steady_ns();
 			const u64 dt = t1 - t0;
+
+			if (boosted)
+			{
+				g_wlock_stats.boosted.fetch_add(1, std::memory_order_relaxed);
+			}
+
+			if (boost_skipped)
+			{
+				g_wlock_stats.boost_skipped.fetch_add(1, std::memory_order_relaxed);
+			}
+
+			if (slept)
+			{
+				g_wlock_stats.slept.fetch_add(1, std::memory_order_relaxed);
+			}
 
 			u64 run1 = 0, queued1 = 0;
 
@@ -798,7 +880,12 @@ namespace vm
 
 		if (range_lock)
 		{
+#ifdef __APPLE__
+			// Built with nullptr so it reads the counter only when the performance report is on.
+			perf_meter<"SUSPEND"_u64> perf0(nullptr);
+#else
 			perf_meter<"SUSPEND"_u64> perf0;
+#endif
 
 #ifdef ANDROID
 			// Counted in batches of 64 per thread: a SPURS title takes this path over a million times
@@ -884,12 +971,12 @@ namespace vm
 				if (auto ptr = +*lock)
 				{
 #ifdef ANDROID
-					// See wlock_wait_stats, wlock_boost and wlock_yield.
+					// See wlock_wait_stats, wlock_boost, wlock_yield and wlock_sleep.
 					const u64 after_spins = wlock_after_spins();
-					const bool boost = wlock_boost(), yield = wlock_yield();
+					const bool boost = wlock_boost(), yield = wlock_yield(), sleep = wlock_sleep();
 					u64 wait_t0 = 0, run0 = 0, queued0 = 0;
 					u32 wait_tid = 0, wait_pc0 = 0;
-					bool sched0 = false, boosted = false;
+					bool sched0 = false, boosted = false, boost_skipped = false, slept = false;
 #endif
 
 					for (u64 spins = 0; !(ptr->state & cpu_flag::wait); spins++)
@@ -905,12 +992,24 @@ namespace vm
 							thread_local u32 s_long_waits = 0;
 							sched0 = (++s_long_waits & k_schedstat_sample_mask) == 0 && wait_tid && read_schedstat(wait_tid, run0, queued0);
 
-							// Only from the normal weighting: a PPU at another priority set it itself.
+							// Only from the normal weighting: a PPU at another priority set it itself, or
+							// the system did, and either way it keeps it. Counted, with the value, so a
+							// report shows when that is what happened.
 							errno = 0;
 
-							if (boost && wait_tid && getpriority(PRIO_PROCESS, wait_tid) == 0 && !errno)
+							if (boost && wait_tid)
 							{
-								boosted = setpriority(PRIO_PROCESS, wait_tid, -8) == 0;
+								const int nice = getpriority(PRIO_PROCESS, wait_tid);
+
+								if (!errno && nice == 0)
+								{
+									boosted = setpriority(PRIO_PROCESS, wait_tid, -8) == 0;
+								}
+								else if (!errno)
+								{
+									boost_skipped = true;
+									g_wlock_stats.skipped_nice.store(nice, std::memory_order_relaxed);
+								}
 							}
 						}
 #endif
@@ -926,15 +1025,36 @@ namespace vm
 						// main_thread pinned in cellSpursRemoveWorkload carrying cpu_flag::memory
 						// but never cpu_flag::wait. The acquire loop above was instrumented first
 						// and reported nothing, which is what pointed here.
+#ifdef __APPLE__
+						// Past 1024 spins each one yields, about 1 us, so 300k waits about as long as 40M plain spins.
+						if (spins == 300'000)
+#else
 						if (spins == 40'000'000)
+#endif
 						{
 							vm_log.error("vm::writer_lock waiting for a PPU thread to reach cpu_flag::wait: id=0x%x '%s' state=0x%x, lock addr=0x%x size=0x%x",
 								ptr->id, ptr->get_name(), +ptr->state, addr, size);
 						}
 
 #ifdef ANDROID
-						// See wlock_yield.
+						// See wlock_yield and wlock_sleep.
 						if (yield && spins >= after_spins) [[unlikely]]
+						{
+							if (sleep && steady_ns() - wait_t0 >= k_wlock_sleep_after_ns)
+							{
+								slept = true;
+								std::this_thread::sleep_for(std::chrono::microseconds(20));
+							}
+							else
+							{
+								std::this_thread::yield();
+							}
+
+							continue;
+						}
+#elif defined(__APPLE__)
+						// Give up the core so a PPU queued behind the spinning SPU threads can run and park.
+						if (spins >= 1024) [[unlikely]]
 						{
 							std::this_thread::yield();
 							continue;
@@ -980,7 +1100,7 @@ namespace vm
 							setpriority(PRIO_PROCESS, wait_tid, 0);
 						}
 
-						note_long_wait(*ptr, wait_t0, wait_tid, sched0, run0, queued0, wait_pc0);
+						note_long_wait(*ptr, wait_t0, wait_tid, sched0, run0, queued0, wait_pc0, boosted, boost_skipped, slept);
 					}
 #endif
 				}
@@ -1353,7 +1473,16 @@ namespace vm
 					if ((old_val ^ start_value) & (page_readable | page_writable))
 					{
 						const auto protection = start_value & page_writable ? utils::protection::rw : (start_value & page_readable ? utils::protection::ro : utils::protection::no);
+#ifdef __APPLE__
+						// Guest pages are 4 KiB but iOS host pages are 16 KiB, so protect the whole host pages
+						// that hold the range. memory_protect rounds the same way inside on POSIX; doing it here
+						// keeps the length the kernel acts on visible at the call.
+						const u64 host_start = utils::page_start(start * 4096ull);
+						const u64 host_end = utils::page_end(start * 4096ull + page_size - 1);
+						utils::memory_protect(g_base_addr + host_start, host_end - host_start + 1, protection);
+#else
 						utils::memory_protect(g_base_addr + start * 4096, page_size, protection);
+#endif
 					}
 
 					range_lock->release(0);
@@ -1597,6 +1726,39 @@ namespace vm
 
 	bool block_t::try_alloc(u32 addr, u64 bflags, u32 size, std::shared_ptr<utils::shm>&& shm) const
 	{
+		if (!size)
+		{
+			return false;
+		}
+
+		if (this->flags & stack_guarded)
+		{
+			ensure(this->size >= 0x100000);
+
+			if (addr < this->addr + 4096 || addr + size - 1 >= this->addr + this->size - 4096 - 1)
+			{
+				return false;
+			}
+
+			// Protect guard pages
+			if (g_pages[addr / 4096 - 1] || g_pages[addr / 4096 + size / 4096])
+			{
+				return  false;
+			}
+
+			// Guard pages must be consecutive for non-edge allocations
+			if (addr > this->addr + 4096 && g_pages[addr / 4096 - 2])
+			{
+				return false;
+			}
+
+			// Same
+			if (size + addr < this->addr + this->size - 4096 && g_pages[addr / 4096 + size / 4096 + 1])
+			{
+				return false;
+			}
+		}
+
 		// Check if memory area is already mapped
 		for (u32 i = addr / 4096; i <= (addr + size - 1) / 4096; i++)
 		{
@@ -1605,9 +1767,6 @@ namespace vm
 				return false;
 			}
 		}
-
-		const u32 page_addr = addr + (this->flags & stack_guarded ? 0x1000 : 0);
-		const u32 page_size = size - (this->flags & stack_guarded ? 0x2000 : 0);
 
 		// No flags are default to readable/writable
 		// Explicit (un...) flags are used to protect from such access
@@ -1637,15 +1796,8 @@ namespace vm
 			flags |= page_1m_size;
 		}
 
-		if (this->flags & stack_guarded)
-		{
-			// Mark overflow/underflow guard pages as allocated
-			ensure(!g_pages[addr / 4096].exchange(page_allocated));
-			ensure(!g_pages[addr / 4096 + size / 4096 - 1].exchange(page_allocated));
-		}
-
 		// Map "real" memory pages; provide a function to search for mirrors with private member access
-		_page_map(page_addr, flags, page_size, shm.get(), this->flags, [](vm::block_t* _this, utils::shm* shm)
+		_page_map(addr, flags, size, shm.get(), this->flags, [](vm::block_t* _this, utils::shm* shm)
 		{
 			auto& map = (_this->m.*block_map)();
 
@@ -1672,23 +1824,15 @@ namespace vm
 		// Fill stack guards with STACKGRD
 		if (this->flags & stack_guarded)
 		{
-			auto fill64 = [](u8* ptr, u64 data, usz count)
+			const auto fill64 = [](u8* ptr, u64 data, usz count)
 			{
-#if defined(_M_X64) && defined(_MSC_VER)
-				__stosq(reinterpret_cast<u64*>(ptr), data, count);
-#elif defined(ARCH_X64)
-				__asm__ ("mov %0, %%rdi; mov %1, %%rax; mov %2, %%rcx; rep stosq;"
-					:
-					: "r" (ptr), "r" (data), "r" (count)
-					: "rdi", "rax", "rcx", "memory");
-#else
-				for (usz i = 0; i < count; i++)
-					reinterpret_cast<u64*>(ptr)[i] = data;
-#endif
+				u64* dst = reinterpret_cast<u64*>(ptr);
+				std::fill(dst, dst + count, data);
 			};
 
-			const u32 enda = addr + size - 4096;
-			fill64(g_sudo_addr + addr, "STACKGRD"_u64, 4096 / sizeof(u64));
+			const u32 begina = addr - 4096;
+			const u32 enda = addr + size;
+			fill64(g_sudo_addr + begina, "STACKGRD"_u64, 4096 / sizeof(u64));
 			fill64(g_sudo_addr + enda, "UNDERFLO"_u64, 4096 / sizeof(u64));
 		}
 
@@ -1867,7 +2011,7 @@ namespace vm
 		const u32 min_page_size = flags & block_size_4k ? 0x1000 : 0x10000;
 
 		// Align to minimal page size
-		const u32 size = utils::align(orig_size, min_page_size) + (flags & stack_guarded ? 0x2000 : 0);
+		const u32 size = utils::align(orig_size, min_page_size);
 
 		// Check alignment (it's page allocation, so passing small values there is just silly)
 		if (align < min_page_size || align != (0x80000000u >> std::countl_zero(align)))
@@ -1915,7 +2059,7 @@ namespace vm
 		{
 			if (try_alloc(addr, flags, size, std::move(shm)))
 			{
-				return addr + (flags & stack_guarded ? 0x1000 : 0);
+				return addr;
 			}
 
 			if (addr == max)
@@ -2010,7 +2154,7 @@ namespace vm
 
 			vm::writer_lock lock;
 
-			const auto found = m_map.find(addr - (flags & stack_guarded ? 0x1000 : 0));
+			const auto found = m_map.find(addr);
 
 			if (found == m_map.end())
 			{
@@ -2023,14 +2167,7 @@ namespace vm
 			}
 
 			// Get allocation size
-			const auto size = found->second.first - (flags & stack_guarded ? 0x2000 : 0);
-
-			if (flags & stack_guarded)
-			{
-				// Clear guard pages
-				ensure(g_pages[addr / 4096 - 1].exchange(0) == page_allocated);
-				ensure(g_pages[addr / 4096 + size / 4096].exchange(0) == page_allocated);
-			}
+			const auto size = found->second.first;
 
 			// Unmap "real" memory pages
 			ensure(size == _page_unmap(addr, size, this->flags, found->second.second.get(), unmap_notification.event_data));
@@ -2096,7 +2233,7 @@ namespace vm
 
 		for (auto& entry : (m.*block_map)())
 		{
-			result += entry.second.first - (flags & stack_guarded ? 0x2000 : 0);
+			result += entry.second.first;
 		}
 
 		return result;
@@ -2246,7 +2383,7 @@ namespace vm
 		for (const auto& [addr, shm] : m_map)
 		{
 			// Assume first page flags represent all the map
-			ar(g_pages[addr / 4096 + !!(flags & stack_guarded)]);
+			ar(g_pages[addr / 4096]);
 
 			ar(addr);
 			ar(shm.first);
@@ -2263,8 +2400,7 @@ namespace vm
 				}
 
 				// Save raw binary image
-				const u32 guard_size = flags & stack_guarded ? 0x1000 : 0;
-				serialize_memory_bytes(ar, vm::get_super_ptr<u8>(addr + guard_size), shm.first - guard_size * 2);
+				serialize_memory_bytes(ar, vm::get_super_ptr<u8>(addr), shm.first);
 			}
 			else
 			{
@@ -2302,8 +2438,8 @@ namespace vm
 				break;
 			}
 
-			const u32 addr0{ar};
-			const u32 size0{ar};
+			u32 addr0{ar};
+			u32 size0{ar};
 
 			u64 pflags = 0;
 
@@ -2341,6 +2477,10 @@ namespace vm
 			{
 				pflags |= block_size_1m;
 			}
+			else
+			{
+				pflags |= block_size_4k;
+			}
 
 			// Map the memory through the same method as alloc() and falloc()
 			// Copy the shared handle unconditionally
@@ -2349,8 +2489,7 @@ namespace vm
 			if (flags & preallocated)
 			{
 				// Load binary image
-				const u32 guard_size = flags & stack_guarded ? 0x1000 : 0;
-				serialize_memory_bytes(ar, vm::get_super_ptr<u8>(addr0 + guard_size), size0 - guard_size * 2);
+				serialize_memory_bytes(ar, vm::get_super_ptr<u8>(addr0), size0);
 			}
 		}
 	}
@@ -2719,10 +2858,52 @@ namespace vm
 
 	inline namespace ps3_
 	{
+#ifdef __APPLE__
+		// Built on first use, and only when the layout has a hook reservation to map.
+		static utils::shm& hook_shm()
+		{
+			static utils::shm s_hook{s_vm_layout.hook_size, ""};
+			return s_hook;
+		}
+#else
 		static utils::shm s_hook{0x800000000, ""};
+#endif
 
 		void init()
 		{
+#ifdef __APPLE__
+			// The hook line and its argument go together, or the format string and arguments disagree.
+			if (g_hook_addr)
+			{
+				vm_log.notice("Guest memory bases address ranges:\n"
+				"vm::g_base_addr = %p - %p\n"
+				"vm::g_sudo_addr = %p - %p\n"
+				"vm::g_exec_addr = %p - %p\n"
+				"vm::g_hook_addr = %p - %p\n"
+				"vm::g_stat_addr = %p - %p\n"
+				"vm::g_reservations = %p - %p\n",
+				g_base_addr, g_base_addr + 0xffff'ffff,
+				g_sudo_addr, g_sudo_addr + 0xffff'ffff,
+				g_exec_addr, g_exec_addr + 0x200000000 - 1,
+				g_hook_addr, g_hook_addr + s_vm_layout.hook_size - 1,
+				g_stat_addr, g_stat_addr + 0xffff'ffff,
+				g_reservations, g_reservations + sizeof(g_reservations) - 1);
+			}
+			else
+			{
+				vm_log.notice("Guest memory bases address ranges:\n"
+				"vm::g_base_addr = %p - %p\n"
+				"vm::g_sudo_addr = %p - %p\n"
+				"vm::g_exec_addr = %p - %p\n"
+				"vm::g_stat_addr = %p - %p\n"
+				"vm::g_reservations = %p - %p\n",
+				g_base_addr, g_base_addr + 0xffff'ffff,
+				g_sudo_addr, g_sudo_addr + 0xffff'ffff,
+				g_exec_addr, g_exec_addr + 0x200000000 - 1,
+				g_stat_addr, g_stat_addr + 0xffff'ffff,
+				g_reservations, g_reservations + sizeof(g_reservations) - 1);
+			}
+#else
 			vm_log.notice("Guest memory bases address ranges:\n"
 			"vm::g_base_addr = %p - %p\n"
 			"vm::g_sudo_addr = %p - %p\n"
@@ -2736,6 +2917,7 @@ namespace vm
 			g_hook_addr, g_hook_addr + 0x800000000 - 1,
 			g_stat_addr, g_stat_addr + 0xffff'ffff,
 			g_reservations, g_reservations + sizeof(g_reservations) - 1);
+#endif
 
 			std::memset(&g_pages, 0, sizeof(g_pages));
 
@@ -2755,10 +2937,17 @@ namespace vm
 			std::memset(g_range_lock_set, 0, sizeof(g_range_lock_set));
 			std::memset(g_range_lock_bits, 0, sizeof(g_range_lock_bits));
 
+#ifdef __APPLE__
+			if (g_hook_addr)
+			{
+				ensure(hook_shm().map(g_hook_addr, utils::protection::rw, true));
+			}
+#else
 #ifdef _WIN32
 			utils::memory_release(g_hook_addr, 0x800000000);
 #endif
 			ensure(s_hook.map(g_hook_addr, utils::protection::rw, true));
+#endif
 		}
 	}
 
@@ -2782,11 +2971,18 @@ namespace vm
 		utils::memory_decommit(g_exec_addr, 0x200000000);
 		utils::memory_decommit(g_stat_addr, 0x100000000);
 
+#ifdef __APPLE__
+		if (g_hook_addr)
+		{
+			utils::memory_decommit(g_hook_addr, s_vm_layout.hook_size);
+		}
+#else
 #ifdef _WIN32
 		s_hook.unmap(g_hook_addr);
 		ensure(utils::memory_reserve(0x800000000, g_hook_addr));
 #else
 		utils::memory_decommit(g_hook_addr, 0x800000000);
+#endif
 #endif
 
 		std::memset(g_range_lock_set, 0, sizeof(g_range_lock_set));

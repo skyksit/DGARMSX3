@@ -9,7 +9,9 @@
 #include "VKCompute.h"
 #include "VKGSRender.h"
 #include "VKFrameGen.h"
+#include "ZeroFG/VKZeroFG.h"
 #include "Emu/RSX/rsx_profiler.h"
+#include "vk_vspec.h"
 #include "vkutils/gpu_timer.h"
 #include "VKHelpers.h"
 #include "VKRenderPass.h"
@@ -29,6 +31,30 @@
 
 #include "util/asm.hpp"
 #include <vulkan/vulkan_core.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#include "ios_jit_dual_map.h"
+#endif
+
+#if TARGET_OS_IPHONE
+namespace
+{
+	// glslang builds its built-in symbol tables on the first parse of a GLSL version, which costs tens of
+	// milliseconds on the RSX thread. The empty shader pays that at boot instead. It uses "#version 450" like the RSX
+	// programs, because glslang keeps one set of tables per version.
+	std::unique_ptr<named_thread<std::function<void()>>> s_glslang_prewarm;
+
+	void start_glslang_prewarm()
+	{
+		s_glslang_prewarm = std::make_unique<named_thread<std::function<void()>>>("RSX glslang prewarm"sv, []()
+		{
+			std::string source = "#version 450\nlayout(location=0) out vec4 ocol;\nvoid main()\n{\n\tocol = vec4(0.);\n}\n";
+			std::vector<u32> spv;
+			spirv::compile_glsl_to_spv(spv, source, ::glsl::glsl_fragment_program, ::glsl::glsl_rules_vulkan);
+		});
+	}
+}
+#endif
 
 namespace vk
 {
@@ -416,6 +442,10 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	g_fxo->need<rsx::dma_manager>();
 	g_fxo->need<vk::driver_manager_thread>();
 
+	// ZeroFG is chosen in the same selector as LSFG: read before the instance, which is created at 1.3
+	// when it is on (device B shares it). A no-op unless built in (Android arm64).
+	VKZeroFG::SetUserSettings(zerofg_wanted(), zerofg_multiplier());
+
 	if (!m_instance.create("RPCS3"))
 	{
 		rsx_log.fatal("Could not find a Vulkan compatible GPU driver. Your GPU(s) may not support Vulkan, or you need to install the Vulkan runtime and drivers");
@@ -484,7 +514,9 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	m_swapchain_dims.height = m_frame->client_height();
 
 	// Read with the same setting init() reads to pick the present mode. See m_swapchain_framegen.
-	m_swapchain_framegen = g_cfg.video.frame_generation != frame_generation_mode::off;
+	m_swapchain_framegen = lsfg_wanted();
+	m_swapchain_zerofg = zerofg_wanted();
+	m_swapchain_prerotation = !g_cfg.video.disable_swapchain_prerotation;
 
 	if (!m_swapchain->init(m_swapchain_dims.width, m_swapchain_dims.height))
 	{
@@ -498,12 +530,45 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 		m_swapchain_dims.height = m_swapchain->get_height();
 	}
 
+	// ZeroFG's own device on this GPU, now that this one is up, when ZeroFG is on. Never fails this one:
+	// any problem leaves ZeroFG off and logged. The window is offered to it on the first present (flip).
+	// ZeroFG keeps this device's details either way: switched on later in the game, its device comes up
+	// then, and it goes again when switched off (zerofg_update_authority).
+	{
+		const vk::physical_device& gpu = m_device->gpu();
+		VkPhysicalDeviceProperties gpu_props{};
+		vkGetPhysicalDeviceProperties(gpu, &gpu_props);
+
+		VKZeroFG::SourceDevice source;
+		source.instance = gpu;
+		source.instance_api_version = VKZeroFG::InstanceApiVersion(VK_API_VERSION_1_2);
+		source.physical_device = gpu;
+		source.device = *m_device;
+		source.queue = m_device->get_graphics_queue();
+		source.queue_family = m_device->get_graphics_queue_family();
+		source.api_version = gpu_props.apiVersion;
+#ifdef __APPLE__
+		source.transfer_queue_family = m_device->get_transfer_queue_family();
+#endif
+		VKZeroFG::OnDeviceCreated(source);
+	}
+
 	// create command buffer...
 	m_command_buffer_pool.create((*m_device), m_device->get_graphics_queue_family());
 	m_primary_cb_list.create(m_command_buffer_pool, vk::command_buffer::access_type_hint::flush_only);
 	m_current_command_buffer = m_primary_cb_list.get();
 	m_current_command_buffer->begin();
 	vk::get_gpu_timer().begin(*m_current_command_buffer, vk::gpu_timer::region::frame);
+
+	// Early submit: read once per renderer, so each boot uses its own game's value.
+	// A threshold below 256 would break the render pass every few draws.
+	if (const u32 threshold = g_cfg.video.vk.early_submit_draw_threshold.get())
+	{
+		m_early_submit_threshold = std::max(threshold, 256u);
+		rsx_log.notice("VK: early submit after %u draws", m_early_submit_threshold);
+	}
+
+	m_early_submit_check_at = m_early_submit_threshold ? m_early_submit_threshold : umax;
 
 	// Create secondary command_buffer for parallel operations
 	m_secondary_command_buffer_pool.create((*m_device), m_device->get_graphics_queue_family());
@@ -518,9 +583,34 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 		m_occlusion_query_manager->set_control_flags(VK_QUERY_CONTROL_PRECISE_BIT, 0);
 	}
 
+#ifdef __APPLE__
+	// A low-memory device starts these 64 MiB rings at 16 MiB; each still grows in 64 MiB steps
+	u32 big_ring_m = 64;
+#ifdef ARCH_ARM64
+	if (utils::low_memory_device())
+	{
+		big_ring_m = 16;
+		rsx_log.notice("Low-memory device: the attrib and shader interpreter rings start at %u MiB", big_ring_m);
+	}
+#endif
+
+#endif
+	// ARMSX3: vertex fetch specialization, decided once per boot from this boot's configuration,
+	// before any vertex program exists (vk_vspec.h). It fetches attributes straight from the
+	// attribute ring through vertex input bindings, so only then does the ring need that usage.
+	const bool vspec_on = vk::vspec::activate(g_cfg.video.vk.vertex_fetch_specialization.get(), *m_device,
+		vk::get_heap_compatible_buffer_types());
+	const VkBufferUsageFlags attrib_ring_usage = vspec_on
+		? (VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)
+		: VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
+
 	// VRAM allocation
 	// This first set is bound persistently, so grow notifications are enabled.
-	m_attrib_ring_info.create(VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, VK_ATTRIB_RING_BUFFER_SIZE_M * 0x100000, vk::heap_pool_default, "attrib buffer", 0x400000, VK_TRUE);
+#ifdef __APPLE__
+	m_attrib_ring_info.create(attrib_ring_usage, big_ring_m * 0x100000, vk::heap_pool_default, "attrib buffer", 0x400000, VK_TRUE);
+#else
+	m_attrib_ring_info.create(attrib_ring_usage, VK_ATTRIB_RING_BUFFER_SIZE_M * 0x100000, vk::heap_pool_default, "attrib buffer", 0x400000, VK_TRUE);
+#endif
 	m_fragment_env_ring_info.create(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_UBO_RING_BUFFER_SIZE_M * 0x100000, vk::heap_pool_low_latency, "fragment env buffer", 0x10000, VK_TRUE);
 	m_vertex_env_ring_info.create(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_UBO_RING_BUFFER_SIZE_M * 0x100000, vk::heap_pool_default, "vertex env buffer", 0x10000, VK_TRUE);
 	m_fragment_texture_params_ring_info.create(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_UBO_RING_BUFFER_SIZE_M * 0x100000, vk::heap_pool_low_latency, "fragment texture params buffer", 0x10000, VK_TRUE);
@@ -554,8 +644,13 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 
 	if (shadermode == shader_mode::async_with_interpreter || shadermode == shader_mode::interpreter_only)
 	{
+#ifdef __APPLE__
+		m_vertex_instructions_buffer.create(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, big_ring_m * 0x100000, vk::heap_pool_low_latency, "vertex instructions buffer", 512 * 16);
+		m_fragment_instructions_buffer.create(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, big_ring_m * 0x100000, vk::heap_pool_low_latency, "fragment instructions buffer", 2048);
+#else
 		m_vertex_instructions_buffer.create(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 64 * 0x100000, vk::heap_pool_low_latency, "vertex instructions buffer", 512 * 16);
 		m_fragment_instructions_buffer.create(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 64 * 0x100000, vk::heap_pool_low_latency, "fragment instructions buffer", 2048);
+#endif
 
 		vk::data_heap_manager::register_ring_buffers
 		({
@@ -577,9 +672,14 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	m_texbuffer_view_size = std::min(limits.maxTexelBufferElements, VK_ATTRIB_RING_BUFFER_SIZE_M * 0x100000u);
 
 	// Initialize bulk allocators
+	// Vertex env entries are 96 bytes, but the shader indexes them from the start of a UBO window
+	// ((offset - window start) / 96). Keep every block and every window start on a multiple of
+	// 768 (the LCM of 256 and 96) so the index is exact at any maxUniformBufferRange. With a 1 MiB
+	// limit, 256-aligned windows started 32 or 64 bytes off and two of every three windows read
+	// the wrong entry.
 	m_vertex_env_allocator = std::make_unique<rsx::data_heap::bulk_allocator<256, 96>>(
 		m_vertex_env_ring_info,
-		std::min<u32>(limits.maxUniformBufferRange / 96u, 1024u));
+		std::min<u32>(limits.maxUniformBufferRange / 96u, 1024u) & ~7u);
 
 	m_transform_constants_allocator = std::make_unique<rsx::data_heap::bulk_allocator<256, 16>>(
 		m_transform_constants_ring_info,
@@ -593,8 +693,9 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 
 	if (m_texbuffer_view_size < 0x800000)
 	{
-		// Warn, only possibly expected on macOS
-		rsx_log.warning("Current driver may crash due to memory limitations (%uk)", m_texbuffer_view_size / 1024);
+		// Old Mali drivers report 64K elements here. A draw past the limit stops the game with "GPU driver
+		// limit" (throw_vertex_view_limit in VKVertexBuffers.cpp), so say up front that it can.
+		rsx_log.warning("This GPU driver allows only %u KB of vertex data per draw. A game that draws more at once stops with \"GPU driver limit\".", m_texbuffer_view_size / 1024);
 	}
 
 	m_max_async_frames = m_swapchain->get_swap_image_count();
@@ -610,12 +711,34 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	null_buffer = std::make_unique<vk::buffer>(*m_device, 32, memory_map.device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
 	null_buffer_view = std::make_unique<vk::buffer_view>(*m_device, null_buffer->value, VK_FORMAT_R8_UINT, 0, 32);
 
+	// Fence poll completion markers, see arm_completion_marker. Read once per renderer, so each boot
+	// uses its own game's setting. Allocated here and not on first use, which is inside a submit,
+	// where an allocation must not ask for a flush.
+	if (g_cfg.video.vk.fence_poll_completion_markers)
+	{
+		// One word per primary command buffer, cleared once and kept mapped, so checking a command
+		// buffer costs a memory read. Host coherent: the GPU's write reaches that read without an
+		// invalidate.
+		const u64 size = VK_MAX_ASYNC_CB_COUNT * sizeof(u32);
+		m_cb_done_markers = std::make_unique<vk::buffer>(*m_device, size, memory_map.host_visible_coherent,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_SYSTEM);
+		m_cb_done_marker_map = static_cast<u32*>(m_cb_done_markers->map(0, size));
+		std::memset(m_cb_done_marker_map, 0, size);
+
+		// A previous renderer may have given up on them; this one starts trusting them again
+		vk::g_completion_marker_failed = false;
+		rsx_log.notice("VK: fence poll completion markers on");
+	}
+
 	// Initialize the shader compiler stack
 #ifdef ANDROID
 	// Not every thread on Android. The workers are pinned to thread_class::general, which is the
 	// little cluster on big.LITTLE (see decay_num_worker_threads), so a worker per SoC thread stacks
 	// several on each little core: no faster, and each extra concurrent pipeline compile is more
 	// driver memory on phones that already run close to the low-memory killer.
+	const int preferred_compiler_threads = g_cfg.video.shader_compiler_threads_count;
+#elif defined(__APPLE__) && defined(ARCH_ARM64)
+	// 0 picks the efficiency-core count, and iOS kills its shader compiler service under memory pressure
 	const int preferred_compiler_threads = g_cfg.video.shader_compiler_threads_count;
 #else
 	const int preferred_compiler_threads = g_cfg.video.shader_compiler_threads_count == 0
@@ -624,6 +747,9 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 #endif
 
 	spirv::initialize_compiler_context();
+#if TARGET_OS_IPHONE
+	start_glslang_prewarm();
+#endif
 	vk::initialize_pipe_compiler(preferred_compiler_threads);
 
 	m_prog_buffer = std::make_unique<vk::program_cache>
@@ -661,7 +787,12 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	// already clamps the layout on any device that lacks it -- so MoltenVK, pre-2023
 	// NVIDIA/AMD/Intel and older Mesa keep the directory they are using instead of eating a
 	// live mid-gameplay rebuild of the whole pipeline cache.
+#ifdef __APPLE__
+	// The leading-literal skip changes fragment program hashes, so pipelines cached before it must not be replayed
+	std::string shader_cache_version = m_device->get_extended_dynamic_state_support() ? "v1.96.1-eds" : "v1.96.1";
+#else
 	std::string shader_cache_version = m_device->get_extended_dynamic_state_support() ? "v1.96-eds" : "v1.96";
+#endif
 #ifdef __ANDROID__
 	if (!m_device->get_framebuffer_loops_support())
 	{
@@ -761,6 +892,11 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	// If we break the renderpasses, MVK loses around 75% of its performance in troublesome spots compared to just doing a CPU sync
 	m_config.supports_hw_conditional_render = (vk::get_driver_vendor() != vk::driver_vendor::MVK);
 
+#ifdef __APPLE__
+	// Tile-based GPUs read a bound target's neighbouring pixels stale in place, so sample a copy
+	m_config.requires_copy_for_feedback_reads = (vk::get_driver_vendor() == vk::driver_vendor::MVK);
+
+#endif
 	// Passthrough DMA
 	m_config.supports_passthrough_dma = m_device->get_external_memory_host_support();
 
@@ -811,6 +947,16 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 		if (m_config.supports_passthrough_dma)
 		{
 			rsx_log.error("AMDGPU kernel driver on Linux and INTEL driver on some platforms cannot support passthrough DMA buffers.");
+			m_config.supports_passthrough_dma = false;
+		}
+		break;
+#endif
+#ifdef __APPLE__
+	case vk::driver_vendor::MVK:
+		// MoltenVK 1.4.0 advertises host memory import but cannot create a buffer over host memory
+		if (m_config.supports_passthrough_dma)
+		{
+			rsx_log.warning("MoltenVK cannot create buffers over imported host memory. Passthrough DMA is disabled.");
 			m_config.supports_passthrough_dma = false;
 		}
 		break;
@@ -926,6 +1072,11 @@ VKGSRender::~VKGSRender()
 	//Wait for device to finish up with resources
 	vkDeviceWaitIdle(*m_device);
 
+	// ZeroFG leaves the window and releases its device first: its presenter is on this renderer's
+	// surface and its handoff holds images of this device.
+	VKZeroFG::DisconnectSurface();
+	VKZeroFG::Shutdown();
+
 	// Frame generation owns fences, a command pool, an allocator and images, all children of this
 	// device. Released here, while it is still alive: without this they outlived it, and the next
 	// boot in the same process reused the stale handles because the stack still looked valid.
@@ -958,8 +1109,13 @@ VKGSRender::~VKGSRender()
 
 	// Shaders
 	vk::destroy_pipe_compiler();        // Ensure no pending shaders being compiled
+#if TARGET_OS_IPHONE
+	s_glslang_prewarm.reset();
+#endif
 	spirv::finalize_compiler_context(); // Shut down the glslang compiler
 	m_prog_buffer->clear();             // Delete shader objects
+	vk::glsl::destroy_shared_descriptor_pools(); // ARMSX3: the draw programs' pools, after them
+	vk::vspec::deactivate();            // The next boot decides again
 	m_shader_interpreter.destroy();
 
 	m_persistent_attribute_storage.reset();
@@ -991,16 +1147,45 @@ VKGSRender::~VKGSRender()
 	m_frame_context_storage.clear();
 
 	m_overlay_recording_img.reset();
+	if (m_zerofg_overlay_layer)
+	{
+		vk::remove_framebuffers_with_image(m_zerofg_overlay_layer.get());
+		m_zerofg_overlay_layer.reset();
+	}
+#ifdef __APPLE__
+	recording_readback_release(true);
+#endif
+	if (m_prerotation_frame)
+	{
+		vk::remove_framebuffers_with_image(m_prerotation_frame->value);
+		m_prerotation_frame.reset();
+	}
+	if (m_vertical_stretch_rows)
+	{
+		vk::remove_framebuffers_with_image(m_vertical_stretch_rows->value);
+		m_vertical_stretch_rows.reset();
+	}
 	remote_capture_release(true);
 	m_stencil_mirror_sampler.reset();
 
 	// Queries
 	m_occlusion_query_manager.reset();
 	m_cond_render_buffer.reset();
+#ifdef __APPLE__
+	m_mrt_alias_dummies.clear();
+#endif
 
 	// Command buffer
 	m_primary_cb_list.destroy();
 	m_secondary_cb_list.destroy();
+
+	// Fence poll completion markers, if the setting was on
+	if (m_cb_done_markers)
+	{
+		m_cb_done_markers->unmap();
+		m_cb_done_markers.reset();
+		m_cb_done_marker_map = nullptr;
+	}
 
 	m_command_buffer_pool.destroy();
 	m_secondary_command_buffer_pool.destroy();
@@ -1025,6 +1210,9 @@ VKGSRender::~VKGSRender()
 
 	// Descriptors
 	vk::descriptors::flush();
+
+	// ZeroFG's offscreen images, before the memory check below counts them as leaked.
+	m_swapchain->release_offscreen();
 
 	// Global resources
 	vk::destroy_global_resources();
@@ -1099,10 +1287,45 @@ bool VKGSRender::on_access_violation(rsx::context* ctx, u32 address, bool is_wri
 	}
 
 	vk::texture_cache::thrashed_set result;
+#ifdef __APPLE__
+	// A fault on memory another guest thread is already reading back waits for that readback and
+	// then retries, instead of queueing a second flush that invalidates the range all over again.
+	const auto flush_cache = &resources->texture_cache;
+	const bool may_register = !g_fxo->get<rsx::dma_manager>().is_current_thread();
+	const bool may_wait = may_register && !RSX(m_ctx)->is_current_thread();
+	utils::address_range32 flush_range{};
+	bool wait_for_flush = false;
+	bool registered = false;
+	{
+		std::lock_guard lock(m_flushes_in_flight_mutex);
+
+		const rsx::invalidation_cause cause = is_writing ? rsx::invalidation_cause::deferred_write : rsx::invalidation_cause::deferred_read;
+		result = resources->texture_cache.invalidate_address(*m_secondary_cb_list.get(), address, cause);
+
+		if (result.violation_handled && result.num_flushable > 0 && may_register)
+		{
+			for (const auto* section : result.sections_to_flush)
+			{
+				const auto range = section->get_section_range();
+				flush_range = flush_range.valid() ? flush_range.get_min_max(range) : range;
+			}
+
+			wait_for_flush = may_wait && std::any_of(m_flushes_in_flight.cbegin(), m_flushes_in_flight.cend(),
+				[&](const flush_in_flight& f) { return f.cache == flush_cache && f.range.overlaps(flush_range); });
+
+			if (!wait_for_flush)
+			{
+				m_flushes_in_flight.push_back({ flush_cache, flush_range });
+				registered = true;
+			}
+		}
+	}
+#else
 	{
 		const rsx::invalidation_cause cause = is_writing ? rsx::invalidation_cause::deferred_write : rsx::invalidation_cause::deferred_read;
 		result = resources->texture_cache.invalidate_address(*m_secondary_cb_list.get(), address, cause);
 	}
+#endif
 
 	if (result.invalidate_samplers)
 	{
@@ -1115,6 +1338,30 @@ bool VKGSRender::on_access_violation(rsx::context* ctx, u32 address, bool is_wri
 		return false;
 	}
 
+#ifdef __APPLE__
+	if (wait_for_flush)
+	{
+		vm::temporary_unlock();
+
+		while (true)
+		{
+			const u32 done = m_flushes_in_flight_done.load();
+			{
+				reader_lock lock(m_flushes_in_flight_mutex);
+				if (std::none_of(m_flushes_in_flight.cbegin(), m_flushes_in_flight.cend(),
+					[&](const flush_in_flight& f) { return f.cache == flush_cache && f.range.overlaps(flush_range); }))
+				{
+					break;
+				}
+			}
+
+			m_flushes_in_flight_done.wait(done);
+		}
+
+		return true;
+	}
+
+#endif
 	if (result.num_flushable > 0)
 	{
 		if (g_fxo->get<rsx::dma_manager>().is_current_thread())
@@ -1179,6 +1426,22 @@ bool VKGSRender::on_access_violation(rsx::context* ctx, u32 address, bool is_wri
 
 		resources->texture_cache.flush_all(*m_secondary_cb_list.next(), result, data_transfer_completed_callback);
 
+#ifdef __APPLE__
+		if (registered)
+		{
+			{
+				std::lock_guard lock(m_flushes_in_flight_mutex);
+				const auto found = std::find_if(m_flushes_in_flight.begin(), m_flushes_in_flight.end(),
+					[&](const flush_in_flight& f) { return f.cache == flush_cache && f.range == flush_range; });
+				ensure(found != m_flushes_in_flight.end());
+				m_flushes_in_flight.erase(found);
+			}
+
+			m_flushes_in_flight_done++;
+			m_flushes_in_flight_done.notify_all();
+		}
+
+#endif
 		if (has_queue_ref)
 		{
 			// Release RSX thread if it's still locked
@@ -1220,13 +1483,38 @@ void VKGSRender::on_unmap_memory_range(const utils::address_range32& range)
 
 void VKGSRender::on_semaphore_acquire_wait()
 {
+	// The RSX is waiting on the guest, so this is as good a moment as the idle loop to put a frame
+	// held for frame generation on screen (VKPresent.cpp, present_after_generated).
+	if (m_present_after_generated)
+	{
+		present_after_generated(false);
+	}
+
 	if (m_flush_requests.pending() ||
 		RSX(m_ctx)->display_ctrl().has_flip_request(rsx::thread::flip_request::emu_requested) ||
 		(m_queue_status & flush_queue_state::deadlock))
 	{
 		RSX(m_ctx)->do_local_task(rsx::FIFO::state::lock_wait);
 	}
+#if defined(__APPLE__) || defined(__ANDROID__)
+	else if (RSX(m_ctx)->eng_interrupt_mask & rsx::pipe_flush_interrupt)
+	{
+		// A ZCULL report fault asks for a pipe flush; a guest spinning on a semaphore it guards waits for that flush.
+		static atomic_t<bool> s_logged = false;
+		if (!s_logged.exchange(true))
+		{
+			rsx_log.notice("RSX: pipe flush serviced during semaphore wait");
+		}
+
+		RSX(m_ctx)->do_local_task(rsx::FIFO::state::lock_wait);
+	}
+#endif
 }
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+// Set while the frame-end quota check asks on_vram_exhausted for an eviction
+static bool s_texture_quota_eviction = false;
+#endif
 
 bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
 {
@@ -1272,14 +1560,37 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
 
 	const auto resources = res();
 	bool texture_cache_relieved = false;
+#ifdef __APPLE__
+#if TARGET_OS_IPHONE
+	// iOS is often killed before fatal, so evict at severe too, at most every 5 s as it needs the hard sync
+	static std::chrono::steady_clock::time_point s_last_severe_eviction{};
+	bool severe_eviction = s_texture_quota_eviction;
+
+	if (const auto now = std::chrono::steady_clock::now();
+		severity == rsx::problem_severity::severe && resources && now - s_last_severe_eviction >= std::chrono::seconds(5))
+	{
+		s_last_severe_eviction = now;
+		severe_eviction = resources->texture_cache.is_overallocated();
+	}
+#else
+	constexpr bool severe_eviction = false;
+#endif
+
+	if (severity >= rsx::problem_severity::fatal || severe_eviction)
+#else
 	if (severity >= rsx::problem_severity::fatal)
+#endif
 	{
 		// Hard sync before trying to evict anything. This guarantees no UAF crashes in the driver.
 		// As a bonus, we also get a free gc pass
 		if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_flush_sites[1]++; flush_command_queue(true, true);
 		g_fxo->get<vk::driver_manager_thread>().drain();
 
+#ifdef __APPLE__
+		if (resources && (severe_eviction || resources->texture_cache.is_overallocated()))
+#else
 		if (resources && resources->texture_cache.is_overallocated())
+#endif
 		{
 			// Evict some unused textures. Do not evict any active references
 			std::set<u32> exclusion_list;
@@ -1288,8 +1599,21 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
 				for (auto i = 0ull; i < texture_array.size(); ++i)
 				{
 					const auto& tex = texture_array[i];
+#if defined(__APPLE__) || defined(__ANDROID__)
+					// A disabled slot keeps a stale offset, and the throwing get_address would end the RSX thread
+					if (!tex.enabled())
+					{
+						continue;
+					}
+
+					if (const auto addr = rsx::get_address(m_ctx, tex.offset(), tex.location(), 1))
+					{
+						exclusion_list.insert(addr);
+					}
+#else
 					const auto addr = rsx::get_address(m_ctx, tex.offset(), tex.location());
 					exclusion_list.insert(addr);
+#endif
 				}
 			};
 
@@ -1333,6 +1657,39 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
 		resources->surface_cache.trim(*m_current_command_buffer, severity);
 	}
 
+#if defined(__APPLE__) || defined(__ANDROID__)
+	// A surface-cache relief can destroy views bound descriptors use, so mark every such slot dirty at any severity
+	if (surface_cache_relieved)
+	{
+		bool invalidate_samplers = false;
+		auto mark_framebuffer_slots = [&](const auto& sampler_states, rsx::flags32_t& dirty_bits)
+		{
+			for (usz i = 0; i < sampler_states.size(); ++i)
+			{
+				if (sampler_states[i] &&
+					sampler_states[i]->upload_context == rsx::texture_upload_context::framebuffer_storage)
+				{
+					dirty_bits |= (1u << i);
+					invalidate_samplers = true;
+				}
+			}
+		};
+
+		mark_framebuffer_slots(m_fs_sampler_descriptors, m_ctx->textures.fragment_textures_dirty);
+		mark_framebuffer_slots(m_vs_sampler_descriptors, m_ctx->textures.vertex_textures_dirty);
+
+		if (invalidate_samplers)
+		{
+			m_samplers_dirty.store(true);
+		}
+	}
+
+	const bool any_cache_relieved = (texture_cache_relieved || surface_cache_relieved);
+	if (severity < rsx::problem_severity::fatal)
+	{
+		return any_cache_relieved;
+	}
+#else
 	const bool any_cache_relieved = (texture_cache_relieved || surface_cache_relieved);
 	if (severity < rsx::problem_severity::fatal)
 	{
@@ -1370,12 +1727,52 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
 			m_samplers_dirty.store(true);
 		}
 	}
+#endif
 
 	// Imminent crash, full GPU sync is the least of our problems
 	if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_flush_sites[2]++; flush_command_queue(true, true);
 
 	return any_cache_relieved;
 }
+
+#ifdef __APPLE__
+void VKGSRender::enforce_texture_cache_quota()
+{
+#if TARGET_OS_IPHONE
+	// Once a second, as is_overallocated logs each time it trips
+	static std::chrono::steady_clock::time_point s_last_check{};
+	static bool s_released_without_sync = false;
+
+	const auto resources = res();
+	const auto now = std::chrono::steady_clock::now();
+	if (!resources || now - s_last_check < std::chrono::seconds(1))
+	{
+		return;
+	}
+
+	s_last_check = now;
+	if (!resources->texture_cache.is_overallocated())
+	{
+		s_released_without_sync = false;
+		return;
+	}
+
+	if (!s_released_without_sync)
+	{
+		// Released sections and temporary copies go first, as dropping them needs no hard sync
+		s_released_without_sync = true;
+		resources->texture_cache.handle_memory_pressure(rsx::problem_severity::moderate);
+		return;
+	}
+
+	// Still over a second later, so evict unused textures; low severity leaves the surface cache alone
+	s_released_without_sync = false;
+	s_texture_quota_eviction = true;
+	on_vram_exhausted(rsx::problem_severity::low);
+	s_texture_quota_eviction = false;
+#endif
+}
+#endif
 
 void VKGSRender::on_descriptor_pool_fragmentation(bool is_fatal)
 {
@@ -1731,6 +2128,18 @@ void VKGSRender::clear()
 		// A fast clear needs the mask to cover every channel of the format
 		const bool use_fast_clear = info.color_mask_full;
 
+		// A clear inside the open pass writes like a draw: reads of these targets made earlier in the
+		// pass with their barrier left out must be ordered first (render_target::post_texture_barrier)
+		vk::g_draw_write_channels = 0xF;
+		for (const auto& index : res()->surface_cache.m_bound_render_target_ids)
+		{
+			auto* surface = res()->surface_cache.m_bound_render_targets[index].second;
+			if (surface->selfread_reads_unordered_with_this_write(*m_current_command_buffer))
+			{
+				surface->post_texture_barrier(*m_current_command_buffer);
+			}
+		}
+
 		if (!use_fast_clear || !full_frame)
 		{
 			// If we're not clobber all the memory, a barrier is required
@@ -1800,11 +2209,113 @@ void VKGSRender::clear()
 		res()->surface_cache.on_write({ update_color, update_color, update_color, update_color }, update_z);
 	}
 
-	if (!clear_descriptors.empty())
+	if (update_color)
 	{
-		begin_render_pass();
+		// A clear inside an open pass writes the targets like a draw (render_target::texture_barrier)
+		for (auto& rtt : res()->surface_cache.m_bound_render_targets)
+		{
+			if (auto surface = std::get<1>(rtt))
+			{
+				surface->selfread_written = 0xF;
+			}
+		}
+	}
+
+	if (!clear_descriptors.empty() && !clear_on_load(clear_descriptors, full_frame))
+	{
+		begin_render_pass(update_z);
 		vkCmdClearAttachments(*m_current_command_buffer, ::size32(clear_descriptors), clear_descriptors.data(), 1, &region);
 	}
+}
+
+// Starts the pass with LOAD_OP_CLEAR instead of loading what was there and clearing over it.
+//
+// On a tiled GPU the load is the expensive half: the whole attachment is read into tile memory at
+// the start of the pass, only to be overwritten. On Turnip it also costs LRZ, Adreno's early depth
+// rejection. A depth clear by vkCmdClearAttachments turns LRZ off for that depth buffer until the
+// buffer is next cleared on load (tu_lrz.cc: "LRZ is DISABLED until depth attachment is cleared
+// when: ... Clearing depth with vkCmdClearAttachments"), and this backend had no other way to
+// clear depth, so LRZ never got to run.
+//
+// Only for whole attachments, at the start of a pass. The clear has to cover the framebuffer,
+// which is the render area every pass here begins with, and the pass must not be open yet: once
+// it is, its loads are behind it and the clear is done in place as before. That also covers a
+// colour clear under a write mask, which draws through attachment_clear_pass and so opens the
+// pass first. A partial stencil clear ends in its own pass, so the depth clear after it still
+// starts this one. ARMSX3_CLEAR_ON_LOAD=0 turns it off.
+bool VKGSRender::clear_on_load(const std::vector<VkClearAttachment>& clears, bool full_frame)
+{
+	static const bool enabled = []
+	{
+		const char* value = std::getenv("ARMSX3_CLEAR_ON_LOAD");
+		return !(value && value[0] == '0');
+	}();
+
+	bool done = false;
+	bool depth = false;
+
+	if (enabled && full_frame && !vk::renderpass_has_no_attachments(m_current_renderpass_key))
+	{
+		// Colour attachment i is m_draw_buffers[i] and the depth/stencil surface comes last
+		// (prepare_rtts), which is also how the clear descriptors number them.
+		const u32 color_count = ::size32(m_draw_buffers);
+		const bool has_ds = m_fbo_images.size() > color_count;
+		const u32 attachment_count = color_count + (has_ds ? 1u : 0u);
+
+		std::array<VkClearValue, rsx::limits::color_buffers_count + 1> values{};
+		u32 color_mask = 0;
+		VkImageAspectFlags ds_aspects = 0;
+		bool usable = color_count <= rsx::limits::color_buffers_count && m_fbo_images.size() == attachment_count;
+
+		for (auto clear = clears.begin(); usable && clear != clears.end(); ++clear)
+		{
+			if (clear->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)
+			{
+				if ((usable = clear->colorAttachment < color_count))
+				{
+					color_mask |= 1u << clear->colorAttachment;
+					values[clear->colorAttachment] = clear->clearValue;
+				}
+			}
+			else if ((usable = has_ds))
+			{
+				ds_aspects |= clear->aspectMask;
+				values[color_count] = clear->clearValue;
+			}
+		}
+
+		if (usable)
+		{
+			done = vk::begin_renderpass_cleared(*m_device, *m_current_command_buffer, m_current_renderpass_key, get_render_pass(),
+				m_draw_fbo->value, { positionu{0u, 0u}, sizeu{m_draw_fbo->width(), m_draw_fbo->height()} },
+				color_mask, ds_aspects, attachment_count, values.data());
+			depth = done && (ds_aspects & VK_IMAGE_ASPECT_DEPTH_BIT);
+		}
+	}
+
+	auto& stats = m_clear_stats;
+	(done ? stats.on_load : full_frame ? stats.in_place : stats.partial)++;
+	stats.depth_on_load += depth ? 1 : 0;
+
+	if ((++stats.calls & 63) == 0)
+	{
+		const u64 now = get_system_time();
+
+		if (!stats.window_start)
+		{
+			stats.window_start = now;
+		}
+		else if (now - stats.window_start >= 30'000'000)
+		{
+			rsx_log.notice("Clears in the last %.0f s: %u cleared on load (%u of them depth), %u in place, %u on part of the frame. Clear on load %s.",
+				(now - stats.window_start) / 1e6, stats.on_load, stats.depth_on_load, stats.in_place, stats.partial, enabled ? "on" : "off");
+
+			stats = {};
+			stats.window_start = now;
+		}
+	}
+
+	return done;
 }
 
 void VKGSRender::retire_completed_work()
@@ -2052,6 +2563,32 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 	}
 	else if (!m_ctx->in_begin_end && state != rsx::FIFO::state::lock_wait)
 	{
+		// Early submit. A long command buffer is otherwise handed to the GPU only at the next
+		// flush point, and the GPU can sit idle until then. Once enough draws are recorded and the
+		// GPU has finished the previous submit, submit what we have. While the GPU is still busy,
+		// ask again only after another eighth of the threshold rather than after every draw.
+		// Off (threshold 0), this is never taken. Contributed by k1r4ct (PR #233).
+		if (m_early_submit_threshold && m_draws_since_submit >= m_early_submit_check_at && !vk::is_uninterruptible())
+		{
+			if (m_primary_cb_list.previous()->poke())
+			{
+				// The buffer submitted below gives its ring memory back once it completes, but the vertex
+				// cache keeps its ranges until the frame ends. Drop them so no later draw reads a reused range.
+				if (const auto resources = res())
+				{
+					resources->vertex_cache->purge();
+				}
+
+				// close_and_submit_command_buffer resets the count and the next check
+				flush_command_queue();
+			}
+			else
+			{
+				// The threshold is at least 256 here, so this is at least 32 draws
+				m_early_submit_check_at = m_draws_since_submit + m_early_submit_threshold / 8;
+			}
+		}
+
 		if (m_ctx->graphics_state & rsx::pipeline_state::framebuffer_reads_dirty)
 		{
 			//This will re-engage locks and break the texture cache if another thread is waiting in access violation handler!
@@ -2062,6 +2599,21 @@ bool VKGSRender::on_local_task(rsx::FIFO::state state)
 			}
 			m_ctx->graphics_state.clear(rsx::pipeline_state::framebuffer_reads_dirty);
 		}
+	}
+
+#ifdef __APPLE__
+	if (state == rsx::FIFO::state::paused)
+	{
+		// iOS often kills a paused app without teardown, so write the cache now, at most once a second
+		m_device->save_pipeline_cache(std::chrono::seconds(1));
+	}
+
+#endif
+	// Once per 64 FIFO commands while the RSX is busy. Not while it waits on a lock another thread
+	// holds: the present takes the queue's submit lock.
+	if (m_present_after_generated && state != rsx::FIFO::state::lock_wait)
+	{
+		present_after_generated(false);
 	}
 
 	return true;
@@ -2190,16 +2742,71 @@ bool VKGSRender::load_program()
 		const bool allow_async = shadermode != shader_mode::recompiler &&
 			!(fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_RANGE);
 
+#ifdef __APPLE__
+		const u64 load_started_us = get_system_time();
+
+		// A skipped fill or copy, or a skipped first write, leaves its target unwritten
+		const bool urgent = allow_async && (fragment_program.ucode_length <= tiny_fp_max_ucode_bytes || bound_target_unwritten());
+
+		std::tie(m_program, m_vertex_prog, m_fragment_prog) = m_prog_buffer->get_graphics_pipeline(
+			&m_ctx->program.cache_hint,
+			vertex_program,
+			fragment_program,
+			m_pipeline_properties,
+			allow_async, true, urgent);
+#else
 		std::tie(m_program, m_vertex_prog, m_fragment_prog) = m_prog_buffer->get_graphics_pipeline(
 			&m_ctx->program.cache_hint,
 			vertex_program,
 			fragment_program,
 			m_pipeline_properties,
 			allow_async, true);
+#endif
+#ifdef __APPLE__
+		if (m_prog_buffer->check_cache_missed())
+		{
+			const u64 us = get_system_time() - load_started_us;
+			m_program_misses++;
+			m_program_miss_us += us;
+			m_program_miss_max_us = std::max(m_program_miss_max_us, us);
+
+			// A missed load with async off built its pipeline here unless it was already pending.
+			if (!allow_async)
+			{
+				m_program_inline++;
+				m_program_inline_tiny += fragment_program.ucode_length <= tiny_fp_max_ucode_bytes;
+				m_program_inline_us += us;
+				m_program_inline_max_us = std::max(m_program_inline_max_us, us);
+			}
+		}
+#endif
+
+		if (vk::vspec::active())
+		{
+			// ARMSX3: prefer the pipeline specialized on this program's last attribute layout
+			// (vk_vspec.h). Until it is built, and for draws with another layout, the generic one
+			// draws. The cache miss flag, and with it the hint below, is the generic lookup's.
+			m_generic_program = nullptr;
+			m_bound_vtx_spec = {};
+
+			if (m_program && m_vertex_prog && m_fragment_prog &&
+				m_vertex_prog->vspec_inputs && m_vertex_prog->has_observed_vtx_spec)
+			{
+				if (const auto specialized = m_prog_buffer->get_specialized_pipeline(
+					*m_vertex_prog, *m_fragment_prog, m_pipeline_properties, m_vertex_prog->observed_vtx_spec))
+				{
+					m_generic_program = m_program;
+					m_program = specialized;
+					m_bound_vtx_spec = m_vertex_prog->observed_vtx_spec;
+				}
+			}
+		}
 
 		vk::leave_uninterruptible();
 
-		if (m_prog_buffer->check_cache_missed())
+		// ARMSX3: not for a pipeline that failed, whose draws are skipped for good
+		if (m_prog_buffer->check_cache_missed() &&
+			!(!m_program && m_vertex_prog && m_fragment_prog && vk::programs_failed(m_vertex_prog->id, m_fragment_prog->id)))
 		{
 			// Notify the user with HUD notification
 			if (g_cfg.misc.show_shader_compilation_hint)
@@ -2219,7 +2826,14 @@ bool VKGSRender::load_program()
 	if (shadermode == shader_mode::async_with_interpreter || shadermode == shader_mode::interpreter_only)
 	{
 		const bool is_interpreter = !m_program;
-		const bool was_interpreter = m_shader_interpreter.is_interpreter(m_prev_program);
+
+		// ARMSX3: what the last draw that ran used, whose constants the buffers hold, laid out for it: all
+		// the transform constants for the interpreter, for a recompiled vertex program only those it reads
+		// unless it indexes them. m_prev_program only changes with the programs, so a hand-over between the
+		// interpreter and a recompiled pipeline of the same programs (that pipeline becoming ready, or
+		// another render state still compiling) could go unseen, and the draw read the other layout.
+		// Contributed by k1r4ct (issue #281).
+		const bool was_interpreter = m_last_program_interpreted;
 
 		// First load the next program if not available
 		if (!m_program)
@@ -2246,6 +2860,12 @@ bool VKGSRender::load_program()
 			{
 				m_stale_constants.set(rsx::draw_state_t::group::fragment_constants);
 			}
+		}
+
+		if (m_program)
+		{
+			// ARMSX3: this draw runs, see was_interpreter above
+			m_last_program_interpreted = is_interpreter;
 		}
 	}
 
@@ -2283,7 +2903,9 @@ void VKGSRender::load_program_env()
 	const bool update_fragment_constants = m_stale_constants.test(rsx::draw_state_t::group::fragment_constants);
 	const bool update_vertex_env = m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::vertex_env);
 	const bool update_fragment_env = m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::fragment_env);
-	const bool update_fragment_texture_env = m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::fragment_texture_env);
+	// The self-read flags are per draw (load_texture_env), so a change in them needs a fresh upload too
+	const bool update_fragment_texture_env = m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::fragment_texture_env) ||
+		m_selfread_tex_mask != m_selfread_uploaded_mask;
 	const bool update_instruction_buffers = (m_interpreter_state.test(rsx::draw_state_t::group::programs) && is_interpreter);
 	const bool update_raster_env = (m_ctx->draw_state.stipple.enabled && m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::stipple));
 	const bool update_instancing_data = REGS(m_ctx)->current_draw_clause.is_trivial_instanced_draw;
@@ -2300,7 +2922,7 @@ void VKGSRender::load_program_env()
 		m_vertex_env_ring_info.unmap();
 		m_vertex_env_dynamic_offset = mem;
 
-		m_vertex_env_buffer_info = m_vertex_env_ring_info.window<256>(m_vertex_env_dynamic_offset, 96, m_device->ubo_window_size(gpu_limits.maxUniformBufferRange));
+		m_vertex_env_buffer_info = m_vertex_env_ring_info.window<768>(m_vertex_env_dynamic_offset, 96, m_device->ubo_window_size(gpu_limits.maxUniformBufferRange));
 		m_vertex_env_dynamic_offset -= m_vertex_env_buffer_info.offset;
 	}
 
@@ -2362,7 +2984,7 @@ void VKGSRender::load_program_env()
 			auto buf = m_fragment_constants_ring_info.map(m_fragment_constants_dynamic_offset, fragment_constants_size);
 
 			m_prog_buffer->fill_fragment_constants_buffer({ reinterpret_cast<float*>(buf), fragment_constants_size },
-				*ensure(m_fragment_prog), m_ctx->program.fragment_program, true);
+				*ensure(m_fragment_prog), m_ctx->program.fragment_program, false);
 
 			m_fragment_constants_ring_info.unmap();
 
@@ -2387,6 +3009,18 @@ void VKGSRender::load_program_env()
 	{
 		m_texture_parameters_dynamic_offset = m_fragment_texture_params_ring_info.static_alloc<256, 768>();
 		auto buf = m_fragment_texture_params_ring_info.map(m_texture_parameters_dynamic_offset, 768);
+
+		if (vk::selfread_mode() == vk::selfread_mode_t::check)
+		{
+			// Applied here, at the upload, because the control words are rebuilt elsewhere whenever texture state changes
+			for (u32 refs = m_ctx->program.fp_metadata.referenced_textures_mask, i = 0; refs; refs >>= 1, ++i)
+			{
+				if (!(refs & 1)) continue;
+				auto& control = m_ctx->program.fragment_program.texture_params[i].control;
+				control = (m_selfread_tex_mask & (1u << i)) ? (control | (1u << vk::selfread_control_bit)) : (control & ~(1u << vk::selfread_control_bit));
+			}
+			m_selfread_uploaded_mask = m_selfread_tex_mask;
+		}
 
 		m_ctx->program.fragment_program.texture_params.write_to(buf, m_ctx->program.fp_metadata.referenced_textures_mask);
 		m_fragment_texture_params_ring_info.unmap();
@@ -2611,6 +3245,95 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 			blend_config);
 	}
 
+	if (vk::vspec::active())
+	{
+		// ARMSX3: vertex fetch specialization (vk_vspec.h), for programs built for it. Interpreted
+		// draws take the code below unchanged: the shader interpreter fetches every attribute
+		// itself, knows nothing of the index rebase and has no push constants at offset 32.
+		m_vin_native_mask = 0;
+		m_vin_vertex_offset = 0;
+		m_draw_use_generic = false;
+		m_vspec_draw = m_vertex_prog && m_vertex_prog->vspec_inputs && !is_current_program_interpreted();
+
+		if (m_vspec_draw)
+		{
+			// Built on the stack, because it is read back below
+			s32 attrib_local[32] = {};
+			RSX(m_ctx)->draw_processor()->fill_vertex_layout_state(
+				m_vertex_layout,
+				m_ctx->program.vp_metadata,
+				vertex_info.first_vertex,
+				vertex_info.allocated_vertex_count,
+				attrib_local,
+				vertex_info.persistent_window_offset,
+				vertex_info.volatile_window_offset);
+
+			const u16 referenced = m_ctx->program.vp_metadata.referenced_inputs_mask;
+
+			// Native fetch through vertex input bindings, for the attributes that allow it and on
+			// single draws only
+			if (const auto& clause = REGS(m_ctx)->current_draw_clause;
+				clause.is_single_draw() && !clause.is_trivial_instanced_draw &&
+				(vertex_info.index_info || vertex_info.vertex_index_base == 0))
+			{
+				for (u32 i = 0; i < 16; ++i)
+				{
+					if (!(referenced & (1u << i)))
+					{
+						continue;
+					}
+
+					const u32 x = static_cast<u32>(attrib_local[i * 2]);
+					const u32 y = static_cast<u32>(attrib_local[i * 2 + 1]);
+					const bool is_volatile = (y >> 30) & 1;
+					const auto& view = is_volatile ? m_volatile_attribute_storage : m_persistent_attribute_storage;
+					if (!view || !vk::vspec::native_capable(x, y, view->info.offset))
+					{
+						continue;
+					}
+
+					m_vin_offsets[i] = view->info.offset + (y & 0x1FFFFFFF);
+					m_vin_native_mask |= (1u << i);
+				}
+
+				if (m_vin_native_mask && vertex_info.index_info)
+				{
+					// Vertex input indexes from the binding offset, so rebase the indices on the GPU
+					// and tell the shader-side fetches that the base is already applied.
+					m_vin_vertex_offset = -static_cast<s32>(vertex_info.vertex_index_base);
+					dst->vertex_base_index = 0;
+					dst->vertex_index_offset = vertex_info.vertex_index_offset + vertex_info.vertex_index_base;
+				}
+			}
+
+			std::memcpy(dst->attrib_data, attrib_local, sizeof(attrib_local));
+
+			// The layout this program's next pipeline gets specialized on. A specialized shader
+			// trusts its specialization, so a draw whose layout differs uses the generic variant.
+			const std::array<u32, 16> observed = vk::vspec::from_layout(attrib_local, referenced, m_vin_native_mask);
+			m_vertex_prog->observed_vtx_spec = observed;
+			m_vertex_prog->has_observed_vtx_spec = vk::vspec::any(observed);
+			m_draw_use_generic = vk::vspec::any(m_bound_vtx_spec) && m_bound_vtx_spec != observed;
+
+			// The per-draw offsets the vertex shader reads from push constants (VKVertexProgram.cpp)
+			const u32 push_block[] =
+			{
+				vs_constant_id_offset,
+				vertex_context_offset,
+				fs_constant_id_offset,
+				fs_context_offset,
+				fs_texture_base_index,
+				fs_stipple_pattern_offset
+			};
+			static_assert(sizeof(push_block) == vk::vspec::push_constant_size);
+			vkCmdPushConstants(*m_current_command_buffer, m_program->layout(), VK_SHADER_STAGE_VERTEX_BIT,
+				vk::vspec::push_constant_offset, sizeof(push_block), push_block);
+
+			m_vertex_layout_ring_info.unmap();
+			return;
+		}
+	}
+
 	// Now actually fill in the data
 	RSX(m_ctx)->draw_processor()->fill_vertex_layout_state(
 		m_vertex_layout,
@@ -2656,8 +3379,76 @@ void VKGSRender::patch_transform_constants(rsx::context* /*ctx*/, u32 index, u32
 	}
 }
 
+// Fence poll completion markers (Video/Vulkan "Fence Poll Completion Markers", off by default).
+//
+// Make the last command of [cmd] write a number of its own into a word of mapped memory, so that
+// poke() can tell from a memory read that the GPU has not got to the end of [cmd] yet, and answer
+// "not yet" without asking the driver about the fence.
+//
+// Every caller of poke() means "is it done, do not wait", and poke() asks with a zero-timeout
+// vkWaitForFences, which is specified to return VK_TIMEOUT at once. Turnip over KGSL before
+// kgsl_poll_timestamp() (measured: Mesa 26.3.0-devel a995eaeda4) hands the zero timeout to KGSL's
+// timestamp wait as 0 ms, which KGSL takes as no timeout: the call sleeps until the fence signals.
+// The poll that pays most is frame generation's, made from right after each flip on the buffers
+// that copy the generated frames into the swapchain (present_after_generated): it parked the RSX
+// thread until the GPU had finished the frame, while the next frame's commands were already in the
+// FIFO. The polls of check_present_status() and early submit sleep the same way whenever the GPU
+// is behind.
+//
+// The marker can only turn an answer into "not yet". While it is unwritten the fence cannot have
+// signalled, because the fence signals after every command of the buffer, this fill and the
+// barrier that makes its write visible to the host included. There is no barrier ahead of the
+// fill, so a written marker does not prove that the commands before it have finished: poke() then
+// asks the fence exactly as it does without markers.
+//
+// Must be the last thing recorded before end(), outside a render pass. Does nothing unless the
+// setting was on when the renderer was created.
+void VKGSRender::arm_completion_marker(vk::command_buffer_chunk* cmd)
+{
+	if (!m_cb_done_markers || vk::g_completion_marker_failed.observe())
+	{
+		return;
+	}
+
+	if (cmd->done_slot == umax)
+	{
+		// A word of its own for each command buffer, so the answer does not depend on the order
+		// in which the GPU completes them
+		if (m_cb_done_slots >= VK_MAX_ASYNC_CB_COUNT)
+		{
+			return;
+		}
+
+		cmd->done_slot = m_cb_done_slots++;
+	}
+
+	if (vk::is_renderpass_open(*cmd))
+	{
+		vk::end_renderpass(*cmd);
+	}
+
+	if (!++m_cb_done_seq)
+	{
+		// 0 is what a cleared marker reads
+		++m_cb_done_seq;
+	}
+
+	const VkDeviceSize offset = cmd->done_slot * sizeof(u32);
+	vkCmdFillBuffer(*cmd, m_cb_done_markers->value, offset, sizeof(u32), m_cb_done_seq);
+	vk::insert_buffer_memory_barrier(*cmd, m_cb_done_markers->value, offset, sizeof(u32),
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+
+	// Until the GPU gets there the word holds what this buffer's previous submission wrote
+	cmd->done_value = m_cb_done_seq;
+	cmd->done_marker = m_cb_done_marker_map + cmd->done_slot;
+}
+
 void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore wait_semaphore, VkSemaphore signal_semaphore, VkPipelineStageFlags pipeline_stage_flags)
 {
+	// Every submit of m_current_command_buffer passes here: early submit counts from zero again
+	m_draws_since_submit = 0;
+	m_early_submit_check_at = m_early_submit_threshold ? m_early_submit_threshold : umax;
+
 	RSX_PROF_SCOPE(submit);
 
 	ensure(!m_queue_status.test_and_set(flush_queue_state::flushing));
@@ -2726,6 +3517,14 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore 
 	}
 
 	vk::get_gpu_timer().end(*m_current_command_buffer, vk::gpu_timer::region::frame);
+
+	if (!pFence)
+	{
+		// A buffer submitted with the caller's own fence is never pending for poke(), so it needs
+		// no marker
+		arm_completion_marker(m_current_command_buffer);
+	}
+
 	m_current_command_buffer->end();
 	m_current_command_buffer->tag();
 
@@ -2767,11 +3566,45 @@ void VKGSRender::close_and_submit_command_buffer(vk::fence* pFence, VkSemaphore 
 
 bool VKGSRender::is_framebuffer_bound() const
 {
+#if defined(__APPLE__) || defined(__ANDROID__)
+	// A retired framebuffer does not count as bound, so on_framebuffer_bound rebuilds it
+	return m_draw_fbo && !m_draw_fbo->retired;
+#else
 	return !!m_draw_fbo;
+#endif
 }
 
+#ifdef __APPLE__
+vk::image* VKGSRender::get_mrt_alias_dummy(vk::image* surface)
+{
+	const u64 key = (u64{static_cast<u32>(surface->format())} << 40) | (u64{surface->width()} << 24) | (u64{surface->height()} << 8) | surface->samples();
+	auto& dummy = m_mrt_alias_dummies[key];
+
+	if (!dummy)
+	{
+		dummy = std::make_unique<vk::viewable_image>(*m_device, m_device->get_memory_mapping().device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+			VK_IMAGE_TYPE_2D, surface->format(), surface->width(), surface->height(), 1, 1, 1, static_cast<VkSampleCountFlagBits>(surface->samples()),
+			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_OPTIMAL,
+			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+			0, VMM_ALLOCATION_POOL_SURFACE_CACHE, RSX_FORMAT_CLASS_COLOR);
+		dummy->change_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	}
+
+	return dummy.get();
+}
+
+#endif
 bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 {
+#if defined(__APPLE__) || defined(__ANDROID__)
+	if (m_draw_fbo && m_draw_fbo->retired)
+	{
+		// Nulling the pointer defeats the ignore_change early return; release while the holder is alive
+		m_draw_fbo->release();
+		m_draw_fbo = nullptr;
+	}
+
+#endif
 	// Frame dump, every pass: the targets about to be replaced are finished, so save them first.
 	if (m_frame_dump.active && m_frame_dump.mode == rsx::frame_dump::dump_mode::every_pass && m_draw_fbo && m_frame_dump.draws) [[unlikely]]
 	{
@@ -2840,7 +3673,20 @@ bool VKGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 	{
 		if (auto surface = std::get<1>(res()->surface_cache.m_bound_render_targets[index]))
 		{
+#ifdef __APPLE__
+			// One image attached twice lets the write-masked slot store stale tiles over the written one
+			if (!m_ctx->fb.layout.color_write_enabled[index] &&
+				std::find(m_fbo_images.begin(), m_fbo_images.end(), surface) != m_fbo_images.end())
+			{
+				m_fbo_images.push_back(get_mrt_alias_dummy(surface));
+			}
+			else
+			{
+				m_fbo_images.push_back(surface);
+			}
+#else
 			m_fbo_images.push_back(surface);
+#endif
 
 			m_ctx->fb.surface_info[index].address = m_ctx->fb.layout.color_addresses[index];
 			m_ctx->fb.surface_info[index].pitch = m_ctx->fb.layout.actual_color_pitch[index];

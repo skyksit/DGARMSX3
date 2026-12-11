@@ -92,17 +92,23 @@ sealed class XmbNode(val key: String, val title: String, val icon: XmbIcon) {
          * preview: given the keys of the focused item and of the open lists, innermost first.
          */
         val aside: (@Composable (keys: List<String>) -> Unit)? = null,
+        /** What Triangle offers on it (an album's Change Cover). */
+        val options: List<XmbOption> = emptyList(),
         val children: () -> List<XmbNode>,
     ) : XmbNode(key, title, icon) {
         override val subtitle: String? get() = sub
     }
 
-    /** Opens a full panel over the XMB, for a screen with more to it than a list. */
+    /**
+     * Opens a full panel over the XMB, for a screen with more to it than a list. A [fullscreen]
+     * one (the video player) has the whole screen, black, with no title row.
+     */
     class Panel(
         key: String,
         title: String,
         icon: XmbIcon,
         private val sub: String? = null,
+        val fullscreen: Boolean = false,
         val content: @Composable (close: () -> Unit) -> Unit,
     ) : XmbNode(key, title, icon) {
         override val subtitle: String? get() = sub
@@ -140,8 +146,8 @@ sealed class XmbNode(val key: String, val title: String, val icon: XmbIcon) {
 /** The same item under another icon. */
 internal fun XmbNode.withIcon(icon: XmbIcon): XmbNode = when (this) {
     is XmbNode.Action -> XmbNode.Action(key, title, icon, subtitle, options, meter, onConfirm)
-    is XmbNode.Folder -> XmbNode.Folder(key, title, icon, subtitle, live, host, aside, children)
-    is XmbNode.Panel -> XmbNode.Panel(key, title, icon, subtitle, content)
+    is XmbNode.Folder -> XmbNode.Folder(key, title, icon, subtitle, live, host, aside, options, children)
+    is XmbNode.Panel -> XmbNode.Panel(key, title, icon, subtitle, fullscreen, content)
     is XmbNode.Setting -> XmbNode.Setting(key, title, icon, editor, value, description, changed, options)
     is XmbNode.Game -> this
 }
@@ -235,8 +241,18 @@ class XmbController(initialColumn: String? = null, initialFocus: Map<String, Int
     var panel by mutableStateOf<XmbNode.Panel?>(null)
     var dialog by mutableStateOf<Dialog?>(null)
 
+    /** Set by an open panel with a layer of its own: Circle goes to it first; true when it took it. */
+    var panelBack: (() -> Boolean)? = null
+
     /** Circle with nothing open: the library ignores it, the in-game menu closes. */
     var onBackAtRoot: () -> Unit = {}
+
+    // The item the cursor is on in each column, by key, and the column's items as they were: when
+    // an item appears or goes above it (Now Playing heading the Music column, a friend coming
+    // online), the cursor stays on that item rather than on the place it was. Only a change in
+    // the items moves it; the cursor moving is the user's.
+    private val focusedKeys = HashMap<String, String>()
+    private val shownItems = HashMap<String, List<XmbNode>>()
 
     internal fun attach(columns: List<XmbColumn>) {
         this.columns = columns
@@ -245,6 +261,18 @@ class XmbController(initialColumn: String? = null, initialFocus: Map<String, Int
             wantedColumn = null
         }
         if (columns.isNotEmpty() && column > columns.lastIndex) column = columns.lastIndex
+        for (c in columns) {
+            val before = shownItems.put(c.key, c.items)
+            val at = focus[c.key] ?: continue
+            val was = focusedKeys[c.key]
+            if (before != null && before !== c.items && was != null && c.items.getOrNull(at)?.key != was &&
+                before.map { it.key } != c.items.map { it.key }
+            ) {
+                val moved = c.items.indexOfFirst { it.key == was }
+                if (moved >= 0) focus[c.key] = moved
+            }
+            c.items.getOrNull(focus[c.key] ?: at)?.let { focusedKeys[c.key] = it.key }
+        }
     }
 
     fun currentColumn(): XmbColumn? = columns.getOrNull(column)
@@ -446,7 +474,8 @@ class XmbController(initialColumn: String? = null, initialFocus: Map<String, Int
                 // applies only on Cross, so backing out is a cancel.
                 editing = null
             }
-            panel != null -> panel = null
+            // A panel with something of its own open (the video player's options) closes that first.
+            panel != null -> if (panelBack?.invoke() != true) panel = null
             levels.isNotEmpty() -> levels.removeAt(levels.lastIndex)
             else -> {
                 XmbSounds.play(XmbSounds.Sfx.CANCEL)
@@ -472,6 +501,12 @@ class XmbController(initialColumn: String? = null, initialFocus: Map<String, Int
                 XmbSounds.play(XmbSounds.Sfx.ERROR)
             }
             is XmbNode.Setting -> if (node.options.isNotEmpty()) {
+                XmbSounds.play(XmbSounds.Sfx.OPTION)
+                options = Options(node.title, node.options)
+            } else {
+                XmbSounds.play(XmbSounds.Sfx.ERROR)
+            }
+            is XmbNode.Folder -> if (node.options.isNotEmpty()) {
                 XmbSounds.play(XmbSounds.Sfx.OPTION)
                 options = Options(node.title, node.options)
             } else {
@@ -550,6 +585,42 @@ object XmbInput {
         val c = controller ?: return false
         if (!blocked && !c.busy) repeat(5) { c.move(0, dir) }
         return true
+    }
+}
+
+/**
+ * L1, R1 and Square for a panel that has a use for them: the music player's previous and next song
+ * and its visualizer, the video player's previous and next video. A panel takes the pad through the
+ * settings registry (as every app screen in a panel does), which has no use for those buttons.
+ * MainActivityRuntime hands them here while a panel is open; [handler] is set by the panel while it
+ * shows and says whether it used the press.
+ */
+object XmbPanelKeys {
+    enum class Key { L1, R1, Square }
+
+    @Volatile var handler: ((Key) -> Boolean)? = null
+
+    /** An Android key code; true when the panel used it. */
+    fun press(keyCode: Int): Boolean {
+        val key = when (keyCode) {
+            android.view.KeyEvent.KEYCODE_BUTTON_L1 -> Key.L1
+            android.view.KeyEvent.KEYCODE_BUTTON_R1 -> Key.R1
+            android.view.KeyEvent.KEYCODE_BUTTON_X -> Key.Square
+            else -> return false
+        }
+        if (XmbInput.controller?.panel == null) return false
+        return handler?.invoke(key) ?: false
+    }
+}
+
+/** While shown, the panel's own use for L1, R1 and Square ([XmbPanelKeys]). */
+@Composable
+internal fun XmbPanelKeysEffect(handler: (XmbPanelKeys.Key) -> Boolean) {
+    val current = androidx.compose.runtime.rememberUpdatedState(handler)
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        val h: (XmbPanelKeys.Key) -> Boolean = { current.value(it) }
+        XmbPanelKeys.handler = h
+        onDispose { if (XmbPanelKeys.handler === h) XmbPanelKeys.handler = null }
     }
 }
 

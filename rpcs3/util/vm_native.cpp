@@ -2,6 +2,11 @@
 #include "Emu/RSX/rsx_profiler.h"
 #include "util/vm.hpp"
 #include "util/asm.hpp"
+#ifdef __APPLE__
+#include "ios_shm_backend.h"
+#include "ios_jit_backend.h"
+#include "ios_jit_dual_map.h"
+#endif
 #ifdef _WIN32
 #include "Utilities/File.h"
 #include "util/dyn_lib.hpp"
@@ -20,6 +25,16 @@
 #if defined(__FreeBSD__)
 #include <sys/sysctl.h>
 #include <vm/vm_param.h>
+#endif
+
+#ifdef __ANDROID__
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <cctype>
+#include <vector>
+#include <string_view>
+#include <unordered_map>
 #endif
 
 #ifdef __linux__
@@ -256,12 +271,8 @@ namespace utils
 		// (via shm::map), which is incompatible with MAP_JIT. Only use MAP_JIT for
 		// non-mapping regions that need JIT executable support.
 #ifdef __APPLE__
-		const int jit_flag = is_memory_mapping || !can_be_jit ? 0 : MAP_JIT;
-#ifdef ARCH_ARM64
-		auto ptr = ::mmap(use_addr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | jit_flag | c_map_noreserve, -1, 0);
-#else
-		auto ptr = ::mmap(use_addr, size, PROT_NONE, MAP_ANON | MAP_PRIVATE | jit_flag | c_map_noreserve, -1, 0);
-#endif
+		// The JIT backend picks flags and protection; a reservation that never holds code is unreadable, so stray pointers fault at once.
+		auto ptr = ::mmap(use_addr, size, utils::jit_backend_reservation_prot(is_memory_mapping, can_be_jit), MAP_ANON | MAP_PRIVATE | utils::jit_backend_reservation_flags(is_memory_mapping, can_be_jit) | c_map_noreserve, -1, 0);
 #else
 		auto ptr = ::mmap(use_addr, size, PROT_NONE, MAP_ANON | MAP_PRIVATE | c_map_noreserve, -1, 0);
 #endif
@@ -323,6 +334,16 @@ namespace utils
 		ensure(::VirtualAlloc(pointer, size, MEM_COMMIT, +prot));
 #else
 		const u64 ptr64 = reinterpret_cast<u64>(pointer);
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+		// On iOS an mprotect asking for W+X reports success but grants less, and one with PROT_WRITE inside an
+		// executable range removes execute for good. The dual-map block got its access once at creation,
+		// so a commit there only confirms it and never reaches the mprotect below.
+		if (utils::jit_dual_map_contains(pointer))
+		{
+			ensure(utils::jit_dual_map_commit(pointer, size, (+prot & PROT_EXEC) != 0));
+			return;
+		}
+#endif
 		ensure(::mprotect(reinterpret_cast<void*>(ptr64 & -get_page_size()), size + (ptr64 & (get_page_size() - 1)), +prot) != -1);
 
 		if constexpr (c_madv_dump != 0)
@@ -346,6 +367,14 @@ namespace utils
 #ifdef _WIN32
 		return ::VirtualAlloc(pointer, size, MEM_COMMIT, +prot) != nullptr;
 #else
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+		// Same W+X trap as memory_commit; ensure, because a false here would quietly send the module to the interpreter.
+		if (utils::jit_dual_map_contains(pointer))
+		{
+			ensure(utils::jit_dual_map_commit(pointer, size, (+prot & PROT_EXEC) != 0));
+			return true;
+		}
+#endif
 		const u64 ptr64 = reinterpret_cast<u64>(pointer);
 		void* const base = reinterpret_cast<void*>(ptr64 & -get_page_size());
 		const usz len = size + (ptr64 & (get_page_size() - 1));
@@ -382,12 +411,30 @@ namespace utils
 #else
 		const u64 ptr64 = reinterpret_cast<u64>(pointer);
 #if defined(__APPLE__) && defined(ARCH_ARM64)
-		// Hack: on macOS, Apple explicitly fails mmap if you combine MAP_FIXED and MAP_JIT.
-		// So we unmap the space and just hope it maps to the same address we got before instead.
-		// The Xcode manpage says the pointer is a hint and the OS will try to map at the hint location
-		// so this isn't completely undefined behavior.
-		ensure(::munmap(pointer, size) != -1);
-		ensure(::mmap(pointer, size, PROT_NONE,  MAP_ANON | MAP_PRIVATE | (can_be_jit ? MAP_JIT : 0), -1, 0) == pointer);
+		// Never munmap an executable range while its write alias lives; the mechanism frees the pages instead.
+		if (utils::jit_dual_map_contains(pointer))
+		{
+			ensure(utils::jit_dual_map_decommit(pointer, size));
+			return;
+		}
+
+		// The same flags the reservation was created with.
+		const int flags = MAP_ANON | MAP_PRIVATE | utils::jit_backend_reservation_flags(false, can_be_jit);
+
+		if (flags & MAP_JIT)
+		{
+			// Hack: on macOS, Apple explicitly fails mmap if you combine MAP_FIXED and MAP_JIT.
+			// So we unmap the space and just hope it maps to the same address we got before instead.
+			// The Xcode manpage says the pointer is a hint and the OS will try to map at the hint location
+			// so this isn't completely undefined behavior.
+			ensure(::munmap(pointer, size) != -1);
+			ensure(::mmap(pointer, size, PROT_NONE, flags, -1, 0) == pointer);
+		}
+		else
+		{
+			// Replaced in place, so no other thread can map into the range between an unmap and a remap.
+			ensure(::mmap(pointer, size, PROT_NONE, flags | MAP_FIXED, -1, 0) == pointer);
+		}
 #else
 		ensure(::mmap(pointer, size, PROT_NONE, MAP_FIXED | MAP_ANON | MAP_PRIVATE | c_map_noreserve, -1, 0) != reinterpret_cast<void*>(uptr{umax}));
 #endif
@@ -416,8 +463,27 @@ namespace utils
 #else
 		const u64 ptr64 = reinterpret_cast<u64>(pointer);
 #if defined(__APPLE__) && defined(ARCH_ARM64)
-		ensure(::munmap(pointer, size) != -1);
-		ensure(::mmap(pointer, size, +prot,  MAP_ANON | MAP_PRIVATE | (can_be_jit ? MAP_JIT : 0), -1, 0) == pointer);
+		// A reset is a decommit then a commit, and on a dual-map range both belong to the mechanism.
+		if (utils::jit_dual_map_contains(pointer))
+		{
+			ensure(utils::jit_dual_map_decommit(pointer, size));
+			ensure(utils::jit_dual_map_commit(pointer, size, (+prot & PROT_EXEC) != 0));
+			return;
+		}
+
+		// The same flags the reservation was created with; the protection stays the caller's.
+		const int flags = MAP_ANON | MAP_PRIVATE | utils::jit_backend_reservation_flags(false, can_be_jit);
+
+		if (flags & MAP_JIT)
+		{
+			// MAP_FIXED with MAP_JIT fails on Apple, so this keeps the unmap and the hinted remap.
+			ensure(::munmap(pointer, size) != -1);
+			ensure(::mmap(pointer, size, +prot, flags, -1, 0) == pointer);
+		}
+		else
+		{
+			ensure(::mmap(pointer, size, +prot, flags | MAP_FIXED, -1, 0) == pointer);
+		}
 #else
 		ensure(::mmap(pointer, size, +prot, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0) != reinterpret_cast<void*>(uptr{umax}));
 #endif
@@ -455,6 +521,11 @@ namespace utils
 		ensure(::munmap(pointer, size) != -1);
 #endif
 	}
+
+#ifdef __ANDROID__
+	std::string memory_map_census();
+	std::string memory_rss_census();
+#endif
 
 	void memory_protect(void* pointer, usz size, protection prot)
 	{
@@ -506,9 +577,255 @@ namespace utils
 		}
 #else
 		const u64 ptr64 = reinterpret_cast<u64>(pointer);
-		ensure(::mprotect(reinterpret_cast<void*>(ptr64 & -get_page_size()), size + (ptr64 & (get_page_size() - 1)), +prot) != -1);
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+		// No caller reaches this with a dual-map range today, but one mprotect there would lose execute for good.
+		if (utils::jit_dual_map_contains(pointer))
+		{
+			ensure(utils::jit_dual_map_commit(pointer, size, (+prot & PROT_EXEC) != 0));
+			return;
+		}
+#endif
+		const int result = ::mprotect(reinterpret_cast<void*>(ptr64 & -get_page_size()), size + (ptr64 & (get_page_size() - 1)), +prot);
+#ifdef __ANDROID__
+		if (result == -1 && errno == ENOMEM) [[unlikely]]
+		{
+			// ARMSX3: with RAM free this is the kernel's cap on the process's mappings. A tester's The
+			// Last of Us died here 6.5 minutes in with 4.5 GB free; say how many there were and what.
+			fmt::throw_exception("mprotect(%p, 0x%x) failed with ENOMEM, out of memory mappings: %s", pointer, size, memory_map_census());
+		}
+#endif
+		ensure(result != -1);
 #endif
 	}
+
+#ifdef __ANDROID__
+	// ARMSX3: how many memory mappings this process holds, against the kernel's cap, and the three
+	// largest groups by what is mapped ("anon" for nothing named). Past vm.max_map_count (65530
+	// unless the vendor raised it) mmap, mprotect and thread creation all fail with ENOMEM while
+	// RAM is free. perf_monitor logs it every 30 seconds.
+	std::string memory_map_census()
+	{
+		std::FILE* maps = std::fopen("/proc/self/maps", "r");
+
+		if (!maps)
+		{
+			return "unreadable";
+		}
+
+		std::unordered_map<std::string, u32> groups;
+		u32 total = 0;
+		char line[1024];
+		bool line_start = true;
+
+		while (std::fgets(line, sizeof(line), maps))
+		{
+			const usz length = std::strlen(line);
+
+			if (line_start)
+			{
+				total++;
+
+				// address perms offset dev inode [pathname]
+				const char* p = line;
+
+				for (int field = 0; field < 5 && *p; field++)
+				{
+					while (*p == ' ')
+						p++;
+					while (*p && *p != ' ' && *p != '\n')
+						p++;
+				}
+
+				while (*p == ' ')
+					p++;
+
+				std::string_view name(p, std::strcspn(p, "\n"));
+				groups[std::string(name.empty() ? std::string_view("anon") : name.substr(0, 60))]++;
+			}
+
+			// A line longer than the buffer comes in pieces; only the first is a new mapping
+			line_start = length && line[length - 1] == '\n';
+		}
+
+		std::fclose(maps);
+
+		u64 cap = 0;
+
+		if (std::FILE* f = std::fopen("/proc/sys/vm/max_map_count", "r"))
+		{
+			unsigned long long value = 0;
+
+			if (std::fscanf(f, "%llu", &value) == 1)
+			{
+				cap = value;
+			}
+
+			std::fclose(f);
+		}
+
+		std::vector<std::pair<u32, std::string>> top;
+		top.reserve(groups.size());
+
+		for (auto& [name, count] : groups)
+		{
+			top.emplace_back(count, name);
+		}
+
+		const usz shown = std::min<usz>(top.size(), 3);
+		std::partial_sort(top.begin(), top.begin() + shown, top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+		std::string result = cap ? fmt::format("%u of %u", total, cap) : fmt::format("%u (cap unreadable)", total);
+
+		for (usz i = 0; i < shown; i++)
+		{
+			fmt::append(result, "%s%s %u", i ? ", " : "; most: ", top[i].second, top[i].first);
+		}
+
+		return result;
+	}
+
+	// ARMSX3: where the process's resident memory is, by what is mapped: RSS and swap summed per
+	// mapping name from /proc/self/smaps, largest five. Says whether growth is GPU buffers the
+	// driver mapped (/dev/mali0, /dev/kgsl-3d0, dmabuf), the C heap (anon:scudo:*), or something
+	// else. Reading smaps costs the kernel time per mapping, so perf_monitor only asks when the
+	// process has grown.
+	std::string memory_rss_census()
+	{
+		std::FILE* smaps = std::fopen("/proc/self/smaps", "r");
+
+		if (!smaps)
+		{
+			return "unreadable";
+		}
+
+		struct group
+		{
+			u64 rss_kb = 0;
+			u64 swap_kb = 0;
+			u64 size_kb = 0;
+			u32 maps = 0;
+		};
+
+		std::unordered_map<std::string, group> groups;
+		group* current = nullptr;
+		char line[1024];
+		bool line_start = true;
+
+		while (std::fgets(line, sizeof(line), smaps))
+		{
+			const usz length = std::strlen(line);
+			const bool starts_line = line_start;
+			line_start = length && line[length - 1] == '\n';
+
+			if (!starts_line)
+			{
+				continue;
+			}
+
+			unsigned long long kb = 0;
+
+			if (std::strncmp(line, "Rss:", 4) == 0)
+			{
+				if (current && std::sscanf(line + 4, "%llu", &kb) == 1) current->rss_kb += kb;
+				continue;
+			}
+
+			if (std::strncmp(line, "Swap:", 5) == 0)
+			{
+				if (current && std::sscanf(line + 5, "%llu", &kb) == 1) current->swap_kb += kb;
+				continue;
+			}
+
+			if (std::strncmp(line, "Size:", 5) == 0)
+			{
+				if (current && std::sscanf(line + 5, "%llu", &kb) == 1) current->size_kb += kb;
+				continue;
+			}
+
+			// A mapping header starts with a hex address range; every other line is "Field: value"
+			const char* dash = std::strchr(line, '-');
+			const char* colon = std::strchr(line, ':');
+			if (!dash || (colon && colon < dash) || !std::isxdigit(static_cast<unsigned char>(line[0])))
+			{
+				continue;
+			}
+
+			// address perms offset dev inode [pathname]
+			const char* p = line;
+			for (int field = 0; field < 5 && *p; field++)
+			{
+				while (*p == ' ')
+					p++;
+				while (*p && *p != ' ' && *p != '\n')
+					p++;
+			}
+			while (*p == ' ')
+				p++;
+
+			std::string_view name(p, std::strcspn(p, "\n"));
+			current = &groups[std::string(name.empty() ? std::string_view("anon") : name.substr(0, 60))];
+			current->maps++;
+		}
+
+		std::fclose(smaps);
+
+		std::vector<std::pair<u64, std::string>> top;
+		top.reserve(groups.size());
+		u64 total_kb = 0, total_swap_kb = 0;
+
+		for (auto& [name, g] : groups)
+		{
+			top.emplace_back(g.rss_kb + g.swap_kb, name);
+			total_kb += g.rss_kb;
+			total_swap_kb += g.swap_kb;
+		}
+
+		const usz shown = std::min<usz>(top.size(), 5);
+		std::partial_sort(top.begin(), top.begin() + shown, top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+		// The kernel's own split. GPU memory a driver maps with PFN mappings counts here but shows
+		// as no RSS in smaps, so a big gap between VmRSS and the smaps total below is that.
+		std::string status;
+		if (std::FILE* f = std::fopen("/proc/self/status", "r"))
+		{
+			while (std::fgets(line, sizeof(line), f))
+			{
+				for (const char* key : {"VmRSS:", "RssAnon:", "RssFile:", "RssShmem:", "VmSwap:"})
+				{
+					unsigned long long value = 0;
+					const usz len = std::strlen(key);
+					if (std::strncmp(line, key, len) == 0 && std::sscanf(line + len, "%llu", &value) == 1)
+					{
+						fmt::append(status, "%s%.*s %llu MB", status.empty() ? "" : ", ", static_cast<int>(len - 1), key, value / 1024);
+					}
+				}
+			}
+			std::fclose(f);
+		}
+
+		std::string result = fmt::format("kernel: %s; smaps: RSS %llu MB + swap %llu MB", status, total_kb / 1024, total_swap_kb / 1024);
+
+		// GPU driver mappings by mapped size, whatever their RSS says
+		for (const char* gpu : {"/dev/mali0", "/dev/kgsl-3d0"})
+		{
+			if (const auto it = groups.find(gpu); it != groups.end())
+			{
+				fmt::append(result, "; %s mapped %llu MB in %u maps (RSS %llu MB)", gpu, it->second.size_kb / 1024, it->second.maps, it->second.rss_kb / 1024);
+			}
+		}
+
+		result += ";";
+
+		for (usz i = 0; i < shown; i++)
+		{
+			const auto& g = groups[top[i].second];
+			fmt::append(result, "%s %s %llu MB (+%llu MB swap, %u maps)", i ? "," : "", top[i].second,
+				g.rss_kb / 1024, g.swap_kb / 1024, g.maps);
+		}
+
+		return result;
+	}
+#endif
 
 	bool memory_lock(void* pointer, usz size)
 	{
@@ -568,6 +885,45 @@ namespace utils
 		ensure(m_file >= 0);
 		ensure(::ftruncate(m_file, m_size) >= 0);
 #else
+#ifdef __APPLE__
+		// The iOS sandbox refuses shm_open whatever the name length, so the container rung opens a file instead.
+		if (shm_backend() == shm_backend_kind::container_file)
+		{
+			const std::string path = shm_container_dir() + "rpcs3-mem-" + std::to_string(reinterpret_cast<u64>(this)) + ".tmp";
+
+			while ((m_file = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, S_IWUSR | S_IRUSR)) == -1)
+			{
+				if (errno == EMFILE)
+				{
+					fmt::throw_exception("Too many open files. Raise the limit and try again.");
+				}
+
+				// A leftover from a crashed run at the same address: unlink and retry.
+				ensure(errno == EEXIST);
+				ensure(::unlink(path.c_str()) >= 0);
+			}
+
+			// Unlinked at once, so nothing is left behind if this process dies.
+			ensure(::unlink(path.c_str()) >= 0);
+		}
+		else
+		{
+			const std::string name = "/rpcs3-mem-" + std::to_string(reinterpret_cast<u64>(this));
+
+			while ((m_file = ::shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, S_IWUSR | S_IRUSR)) == -1)
+			{
+				if (errno == EMFILE)
+				{
+					fmt::throw_exception("Too many open files. Raise the limit and try again.");
+				}
+
+				ensure(errno == EEXIST);
+			}
+
+			ensure(::shm_unlink(name.c_str()) >= 0);
+		}
+
+#else
 		const std::string name = "/rpcs3-mem-" + std::to_string(reinterpret_cast<u64>(this));
 
 		while ((m_file = ::shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, S_IWUSR | S_IRUSR)) == -1)
@@ -581,6 +937,7 @@ namespace utils
 		}
 
 		ensure(::shm_unlink(name.c_str()) >= 0);
+#endif
 		ensure(::ftruncate(m_file, m_size) >= 0);
 #endif
 	}
@@ -778,6 +1135,10 @@ namespace utils
 #if defined(__NetBSD__) || defined(__APPLE__)
 		// Always ON
 		vm_overcommit = 0;
+#ifdef __APPLE__
+		// A non-zero answer takes the open-then-unlink storage path below when the container rung is in use.
+		vm_overcommit = shm_backend() == shm_backend_kind::container_file ? -1 : 0;
+#endif
 #elif defined(__FreeBSD__)
 		auto vm_sz = sizeof(int);
 		int mib[2]{CTL_VM, VM_OVERCOMMIT};

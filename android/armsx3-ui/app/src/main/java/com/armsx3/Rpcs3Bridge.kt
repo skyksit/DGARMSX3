@@ -57,23 +57,27 @@ object Rpcs3Bridge {
      * Reported as issue #15, where it looked like a firmware installer bug because the core is
      * dlopen'd lazily and installing firmware was the first thing that needed it.
      *
-     * Fails OPEN. An unreadable or unfamiliar /proc/cpuinfo returns null, because refusing to
-     * start a device that would have worked is worse than the crash this avoids.
+     * It asks the kernel: the AT_HWCAP bits in this process's auxiliary vector, which is what
+     * getauxval(AT_HWCAP) returns. It used to read the text of /proc/cpuinfo instead, and that
+     * told a Nothing Phone (2a) (Dimensity 7200 Pro, ARMv9 cores) that it lacked both extensions
+     * (issue #284): the feature list a process sees there is not the 64-bit one on every kernel,
+     * and the kernel's own comment on that file says to read the hwcaps instead. The kernel sets a
+     * hwcap bit only when every core has the feature, so one check covers all of them.
+     *
+     * Fails OPEN. An unreadable auxiliary vector returns null, because refusing to start a device
+     * that would have worked is worse than the crash this avoids.
      */
     private fun unsupportedCpuReason(): String? {
-        val perCore = runCatching {
-            File("/proc/cpuinfo").readLines()
-                .filter { it.trimStart().startsWith("Features") }
-                .map { it.substringAfter(':').trim().split(' ').filter { f -> f.isNotEmpty() }.toSet() }
-        }.getOrNull().orEmpty()
+        val caps = kernelHwcap()
+        if (caps == null) {
+            android.util.Log.w("ARMSX3", "CPU check: AT_HWCAP could not be read, not checking")
+            return null
+        }
+        android.util.Log.i("ARMSX3", "CPU check: AT_HWCAP=0x" + java.lang.Long.toHexString(caps))
 
-        if (perCore.isEmpty()) return null
-
-        // Checked across every core listed, not just the first: emulator threads are scheduled on
-        // all of them, so one core lacking the extension is enough to fault.
         val missing = buildList {
-            if (perCore.any { "atomics" !in it }) add("LSE atomics")
-            if (perCore.any { "asimdrdm" !in it }) add("RDMA")
+            if ((caps and HWCAP_ATOMICS) == 0L) add("LSE atomics")
+            if ((caps and HWCAP_ASIMDRDM) == 0L) add("RDMA")
         }
 
         if (missing.isEmpty()) return null
@@ -82,6 +86,33 @@ object Rpcs3Bridge {
         return "This device's CPU is ARMv8.0 and ARMSX3 requires ARMv8.1 " +
             "(missing " + names + "). No ARMSX3 build can run on it."
     }
+
+    // arm64 <linux/auxvec.h> and <asm/hwcap.h>
+    private const val AT_NULL = 0L
+    private const val AT_HWCAP = 16L
+    private const val HWCAP_ATOMICS = 1L shl 8
+    private const val HWCAP_ASIMDRDM = 1L shl 12
+
+    /**
+     * AT_HWCAP from /proc/self/auxv, or null if it cannot be read. The file is pairs of
+     * native-endian 64-bit words (type, value) ending with AT_NULL, in a 64-bit process.
+     */
+    private fun kernelHwcap(): Long? = runCatching {
+        if (!android.os.Process.is64Bit()) return@runCatching null
+        val auxv = File("/proc/self/auxv").inputStream().use { it.readBytes() }
+        val words = java.nio.ByteBuffer.wrap(auxv).order(java.nio.ByteOrder.nativeOrder())
+        var hwcap: Long? = null
+        while (words.remaining() >= 16) {
+            val type = words.long
+            val value = words.long
+            if (type == AT_NULL) break
+            if (type == AT_HWCAP) {
+                hwcap = value
+                break
+            }
+        }
+        hwcap
+    }.getOrNull()
 
     /** Toast on the main looper -- Toast.makeText throws on a thread with no Looper. */
     private fun reportFatal(context: Context, message: String) {
@@ -202,6 +233,10 @@ object Rpcs3Bridge {
         runCatching { com.armsx2.config.ConfigDatabase.purgeIfStale() }
         // Applies whether or not the database was ever downloaded.
         runCatching { com.armsx2.config.ConfigDatabase.ensureLocalOverrides() }
+        // The SPU object cache goes in the app's own cache folder on internal storage: thousands of
+        // small files, slow and wasteful on the data folder (an exFAT card gives each a 128 KB
+        // cluster), and Android empties this folder itself when the phone runs low on space.
+        appContext?.cacheDir?.absolutePath?.let { dir -> runCatching { ARMSX3.instance.setPrivateCacheDir(dir) } }
         ARMSX3.instance.initialize(ARMSX3.rootDirectory, "00000001", com.armsx2.DeviceTier.socIdentity())
         ARMSX3.initialized = true
 
@@ -788,6 +823,7 @@ object Rpcs3Bridge {
                 "MSAA" -> Rpcs3Settings.setMsaa(asInt(value))
                 "Shader Mode" -> Rpcs3Settings.setShaderMode(asInt(value))
                 "Frame Generation" -> Rpcs3Settings.setFrameGeneration(asInt(value))
+                "ZeroFG Frame Generation" -> Rpcs3Settings.setZeroFg(asInt(value))
                 "Frame Generation Performance Mode" -> Rpcs3Settings.setFrameGenPerformance(asBool(value))
                 "Frame Generation Flow Scale" -> Rpcs3Settings.setFrameGenFlowScale(asInt(value))
                 "Frame Generation Target Rate" -> Rpcs3Settings.setFrameGenTargetRate(asInt(value))
@@ -828,6 +864,7 @@ object Rpcs3Bridge {
                 "Cubeb Backend" -> Rpcs3Settings.setCubebBackend(asInt(value))
                 "Microphone Type" -> Rpcs3Settings.setMicrophoneType(asInt(value))
                 "Microphone Devices" -> Rpcs3Settings.setMicrophoneDevices(value)
+                "Voice Chat Microphone Volume" -> Rpcs3Settings.setVoiceChatMicVolume(asInt(value))
                 else -> return false
             }
 
@@ -864,6 +901,7 @@ object Rpcs3Bridge {
                 "Derive MAC from PSID" -> Rpcs3Settings.setDeriveMacFromPsid(asBool(value))
                 "PSN Country" -> Rpcs3Settings.setPsnCountry(value)
                 "Clans Enabled" -> Rpcs3Settings.setClansEnabled(asBool(value))
+                "Voice Chat Enabled" -> Rpcs3Settings.setVoiceChatEnabled(asBool(value))
                 else -> return false
             }
 
@@ -1105,11 +1143,33 @@ object Rpcs3Bridge {
     @JvmStatic
     fun getVersion(): String = runCatching { ARMSX3.instance.getVersion() }.getOrDefault("")
 
+    /**
+     * The FPS RPCS3's performance overlay shows: the frames the game presented between two readings,
+     * over the time between them. A reading comes no sooner than 400 ms after the last, so callers
+     * asking more often share it; one after more than two seconds starts over (0) rather than
+     * averaging the gap, which could reach back into another game.
+     */
     @JvmStatic
-    fun getFps(): Float {
-        Unsupported.note("getFPS")
-        return 0f
+    fun getFps(): Float = synchronized(fpsLock) {
+        val now = android.os.SystemClock.elapsedRealtimeNanos()
+        val frames = runCatching { ARMSX3.instance.getPresentedFrames() }.getOrDefault(0L)
+        val gap = now - fpsAtNs
+        if (fpsFrames < 0 || frames < fpsFrames || gap > 2_000_000_000L) {
+            fpsFrames = frames
+            fpsAtNs = now
+            fps = 0f
+        } else if (gap >= 400_000_000L) {
+            fps = (frames - fpsFrames) * 1e9f / gap
+            fpsFrames = frames
+            fpsAtNs = now
+        }
+        fps
     }
+
+    private val fpsLock = Any()
+    private var fpsFrames = -1L
+    private var fpsAtNs = 0L
+    private var fps = 0f
 
     // ---------------------------------------------------------------
     // Pad input
@@ -1396,6 +1456,21 @@ object Rpcs3Bridge {
     fun rpcnGetFriends(): String =
         runCatching { ARMSX3.instance.rpcnGetFriends() }.getOrElse { "{}" }
 
+    /** In-game voice chat's other players: (npid, muted). Empty with no game or no voice chat. */
+    fun voiceChatMembers(): List<Pair<String, Boolean>> = runCatching {
+        val a = org.json.JSONArray(ARMSX3.instance.voiceChatMembers())
+        (0 until a.length()).map { a.getJSONObject(it).let { o -> o.getString("npid") to o.optBoolean("muted") } }
+    }.getOrElse { emptyList() }
+
+    fun voiceChatSetMemberMuted(npid: String, muted: Boolean) {
+        runCatching { ARMSX3.instance.voiceChatSetMemberMuted(npid, muted) }
+    }
+
+    fun voiceChatMicMuted(): Boolean = runCatching { ARMSX3.instance.voiceChatMicMuted() }.getOrElse { false }
+
+    /** Mutes or unmutes our microphone in voice chat; the new state. */
+    fun voiceChatToggleMic(): Boolean = runCatching { ARMSX3.instance.voiceChatToggleMic() }.getOrElse { false }
+
     fun rpcnFriendsSession(open: Boolean): String =
         runCatching { ARMSX3.instance.rpcnFriendsSession(open) }.getOrElse { it.message ?: "" }
 
@@ -1583,6 +1658,11 @@ object Rpcs3Bridge {
     @JvmStatic
     fun takeGameError(): String =
         runCatching { ARMSX3.instance.takeGameError() }.getOrDefault("")
+
+    /** True once, when a game pipeline failed on Qualcomm's own driver (GameErrorNotice.showDriverHint). */
+    @JvmStatic
+    fun takeDriverHint(): Boolean =
+        runCatching { ARMSX3.instance.takeDriverHint() }.getOrDefault(false)
 
     /** One key transition for cellKb. See ARMSX3.keyboardKey. */
     @JvmStatic
@@ -1775,8 +1855,12 @@ object Rpcs3Bridge {
         val label: String,
         private val motors: List<Vibrator> = emptyList(),
         private val usb: com.armsx2.input.UsbRumble.Pad? = null,
+        // The port whose DualShock 3s the USB takeover drives (UsbRumble.rumbleDualShock3), or -1.
+        private val ds3Port: Int = -1,
+        // What else plays as that player and rumbles with them ("All controllers play as Player 1").
+        private val also: RumbleTarget? = null,
     ) {
-        val motorCount get() = if (usb != null) 2 else motors.size
+        val motorCount get() = if (usb != null || ds3Port >= 0) 2 else motors.size
 
         /** Motor levels, 0..255, as the guest asked for them, scaled by the strength setting. */
         fun play(large: Int, small: Int) {
@@ -1791,6 +1875,11 @@ object Rpcs3Bridge {
             if (usb != null) {
                 // A real pad with two real motors: pass both through rather than flattening them.
                 usb.rumble(l, s)
+                return
+            }
+            if (ds3Port >= 0) {
+                com.armsx2.input.UsbRumble.rumbleDualShock3(ds3Port, l, s)
+                also?.play(large, small)
                 return
             }
             // One vibrator, two motors: take the stronger. The small motor is the high-frequency
@@ -1809,11 +1898,17 @@ object Rpcs3Bridge {
         fun cancel() {
             val port = usb
             if (port != null) { runCatching { port.stop() }; return }
+            if (ds3Port >= 0) {
+                runCatching { com.armsx2.input.UsbRumble.rumbleDualShock3(ds3Port, 0, 0) }
+                also?.cancel()
+                return
+            }
             motors.forEach { runCatching { it.cancel() } }
         }
 
         fun sameAs(other: RumbleTarget?): Boolean =
-            other != null && other.motors == motors && other.usb === usb
+            other != null && other.motors == motors && other.usb === usb && other.ds3Port == ds3Port &&
+                (if (also == null) other.also == null else also.sameAs(other.also))
     }
 
     /** Low volume by design: only resolution changes and explicit tests are logged, never the
@@ -1965,7 +2060,20 @@ object Rpcs3Bridge {
      * mid-session. Callers only ask when the motor state changes, so enumerating devices is not a
      * per-frame cost.
      */
-    private fun vibrator(port: Int = 0): RumbleTarget? = vibratorFor(deviceForPort(port), handheld = port == 0)
+    private fun vibrator(port: Int = 0): RumbleTarget? {
+        // A DualShock 3 the USB takeover drives has no Android device to look up: it is found by
+        // the port it plays as, and no other controller rumbles for that player, except under "All
+        // controllers play as Player 1", where the player's other pads rumble with it.
+        if (com.armsx2.input.UsbRumble.drivesDualShock3(port)) {
+            val others = if (PadRouter.allToPlayer1) vibratorFor(deviceForPort(port), handheld = port == 0) else null
+            return RumbleTarget(
+                "DualShock 3 (USB)" + (others?.let { " and ${it.label}" } ?: ""),
+                ds3Port = port,
+                also = others,
+            )
+        }
+        return vibratorFor(deviceForPort(port), handheld = port == 0)
+    }
 
     /** [vibrator] for a given controller. [handheld]: this device's own motor may stand in. */
     private fun vibratorFor(dev: android.view.InputDevice?, handheld: Boolean): RumbleTarget? {
@@ -2072,7 +2180,9 @@ object Rpcs3Bridge {
                     // Port 0 is always polled: touch controls and a pad yet to send its first
                     // event both play as player 1. Higher ports only once a pad has claimed
                     // them, so a single-player session does not poll seven ports for silence.
-                    if (port != 0 && PadRouter.deviceIdForPort(port) < 0) continue
+                    if (port != 0 && PadRouter.deviceIdForPort(port) < 0 &&
+                        !com.armsx2.input.UsbRumble.drivesDualShock3(port)
+                    ) continue
 
                     val packed = runCatching { ARMSX3.instance.getPadRumble(port) }.getOrDefault(0)
                     val large = (packed shr 8) and 0xFF
@@ -2162,6 +2272,7 @@ object Rpcs3Bridge {
         val onPad = controllerVibrator(port) != null
         return when {
             !rumbleEnabled -> "Vibration is switched off in settings"
+            com.armsx2.input.UsbRumble.drivesDualShock3(port) -> "Rumble sent to ${vib?.label ?: "DualShock 3 (USB)"}"
             vib == null ->
                 if (PadRouter.deviceIdForPort(port) >= 0)
                     "Player ${port + 1}'s controller exposes no vibration motor to Android"

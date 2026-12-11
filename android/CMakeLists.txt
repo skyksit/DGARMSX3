@@ -62,6 +62,8 @@ add_library(armsx3-core SHARED
     src/remote_play.cpp
     # XMB mode: the boot sound and a game's SND0 and ICON1, decoded with the core's FFmpeg.
     src/xmb-media.cpp
+    # XMB mode: videos Android cannot play (AVI, WMV, MPEG), FFmpeg to the surface and AAudio.
+    src/xmb-player.cpp
     # Remote play online hosting: a port opened on the router (UPnP) for the session.
     src/remote_play_upnp.cpp
     # Carried from an earlier Android fork; no upstream equivalent.
@@ -92,6 +94,109 @@ target_include_directories(rpcs3_emu PRIVATE
     ${CMAKE_SOURCE_DIR}/3rdparty/librashader/include
 )
 
+# The SPU object cache key's code identity (spu_codegen_identity.py, which says what it covers).
+# Worked out on every build before anything in rpcs3_emu compiles, so no core can be built with an
+# identity its own sources did not produce, whatever builds it. Each build directory has its own,
+# since each variant compiles with its own flags; only SPUCommonRecompiler.cpp includes it, and
+# the header is rewritten only when the identity changes.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(ARMSX3_SPU_IDENTITY_DIR "${CMAKE_CURRENT_BINARY_DIR}/spu_codegen_identity")
+add_custom_target(armsx3_spu_codegen_identity
+    COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/spu_codegen_identity.py"
+        "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}" "${ARMSX3_SPU_IDENTITY_DIR}/spu_codegen_identity_android.h"
+    BYPRODUCTS "${ARMSX3_SPU_IDENTITY_DIR}/spu_codegen_identity_android.h"
+    VERBATIM)
+# The units it preprocesses include headers that LLVM's tablegen writes (IR/Attributes.inc, the
+# intrinsics headers, CodeGen/GenVT.inc, Analysis/TargetLibraryInfo.inc). Nothing else orders this
+# target after them, so in a fresh build directory (CI) it ran before they existed and the build
+# stopped. It waits for every header target LLVM declares public. LLVM (3rdparty) is processed
+# before this directory, so the targets already exist here when LLVM is built in-tree.
+foreach(_llvm_headers intrinsics_gen vt_gen analysis_gen target_parser_gen omp_gen acc_gen)
+    if(TARGET ${_llvm_headers})
+        add_dependencies(armsx3_spu_codegen_identity ${_llvm_headers})
+    endif()
+endforeach()
+add_dependencies(rpcs3_emu armsx3_spu_codegen_identity)
+# A per-source include directory, so no other translation unit's command line changes.
+set_property(SOURCE "${CMAKE_SOURCE_DIR}/rpcs3/Emu/Cell/SPUCommonRecompiler.cpp"
+    TARGET_DIRECTORY rpcs3_emu APPEND PROPERTY INCLUDE_DIRECTORIES "${ARMSX3_SPU_IDENTITY_DIR}")
+# ---------------------------------------------------------------------------
+# ZeroFG: frame generation on its own Vulkan 1.3 device (rpcs3/Emu/RSX/VK/ZeroFG/)
+#
+# The engine is the ZeroFG library (https://github.com/hy300leosquizz-ctrl/ZeroFG,
+# Apache-2.0 OR GPL-2.0-or-later, taken here under the GPL). ZEROFG_SOURCE_DIR points at a local
+# checkout; without one the pinned commit is fetched. The presenter side is the same repository's
+# portable host kit (host/portable), which builds the ZeroFG Independent Presenter unchanged and
+# needs a {fmt} target for its logging. RPCS3 has its own fmt namespace (Utilities/StrFmt.h), so
+# {fmt} is header-only and only the kit's sources and the adapter see it, never the rest of the
+# core. The engine's shaders ship compiled: nothing beyond the NDK is needed.
+# ---------------------------------------------------------------------------
+option(ARMSX3_ENABLE_ZEROFG "Build ZeroFG frame generation" ON)
+# The adapter is always built: without ARMSX3_HAS_ZEROFG every entry point is a no-op, so the
+# renderer calls it with no #ifdef of its own. It needs nothing of stdafx.h.
+set(_zerofg_adapter "${CMAKE_SOURCE_DIR}/rpcs3/Emu/RSX/VK/ZeroFG/VKZeroFG.cpp")
+target_sources(rpcs3_emu PRIVATE "${_zerofg_adapter}"
+    "${CMAKE_SOURCE_DIR}/rpcs3/Emu/RSX/VK/ZeroFG/VKZeroFGLog.cpp")
+set_source_files_properties("${_zerofg_adapter}"
+    DIRECTORY "${CMAKE_SOURCE_DIR}/rpcs3/Emu"
+    PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+if(ARMSX3_ENABLE_ZEROFG AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+    include(FetchContent)
+
+    # The NDK's Vulkan headers, which the core builds with too (VulkanAPI.h), staged alone: an
+    # include path on the whole sysroot would put libc's headers ahead of libc++'s wrappers.
+    set(_zerofg_ndk_include "${CMAKE_SYSROOT}/usr/include")
+    if(NOT EXISTS "${_zerofg_ndk_include}/vulkan/vulkan_core.h")
+        message(FATAL_ERROR "ZeroFG: no Vulkan headers in the NDK sysroot (${_zerofg_ndk_include})")
+    endif()
+    set(_zerofg_vulkan_headers "${CMAKE_BINARY_DIR}/zerofg_vulkan_headers")
+    file(COPY "${_zerofg_ndk_include}/vulkan" "${_zerofg_ndk_include}/vk_video"
+        DESTINATION "${_zerofg_vulkan_headers}")
+    set(ZEROFG_VULKAN_HEADERS_DIR "${_zerofg_vulkan_headers}" CACHE PATH "" FORCE)
+    set(ZEROFG_HOST_VULKAN_HEADERS_DIR "${_zerofg_vulkan_headers}" CACHE PATH "" FORCE)
+
+    # The SPIR-V the release ships, not whatever glslang this machine happens to have.
+    set(ZEROFG_PREBUILT_SHADERS ON CACHE STRING "" FORCE)
+    set(ZEROFG_SOURCE_DIR "" CACHE PATH "Local ZeroFG checkout (empty: fetch the pinned commit)")
+    if(ZEROFG_SOURCE_DIR)
+        add_subdirectory("${ZEROFG_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/zerofg")
+        set(_zerofg_root "${ZEROFG_SOURCE_DIR}")
+    else()
+        FetchContent_Declare(zerofg
+            GIT_REPOSITORY https://github.com/hy300leosquizz-ctrl/ZeroFG.git
+            # ZeroFG 1.2.2 (RZ+, x2 to x4, the Advanced VTF Filter, the presenter's latency fixes),
+            # dual-licensed Apache-2.0 OR GPL-2.0-or-later. The commit, not a tag: a tag can be moved to
+            # other code after review.
+            GIT_TAG 7f7774937d338f91ffb383de3efecf30456e181b)
+        FetchContent_MakeAvailable(zerofg)
+        set(_zerofg_root "${zerofg_SOURCE_DIR}")
+    endif()
+
+    FetchContent_Declare(zerofg_fmt
+        GIT_REPOSITORY https://github.com/fmtlib/fmt.git
+        # {fmt} 11.1.4, by commit for the same reason (a commit cannot be fetched shallow).
+        GIT_TAG 123913715afeb8a437e6388b4473fcc4753e1c9a)
+    set(FMT_INSTALL OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(zerofg_fmt)
+    set(ZEROFG_HOST_FMT_TARGET "fmt::fmt-header-only" CACHE STRING "" FORCE)
+    add_subdirectory("${_zerofg_root}/host/portable" "${CMAKE_BINARY_DIR}/zerofg_host")
+
+    # Only the adapter sees the kit's and the engine's headers, and only it is told ZeroFG is in.
+    # Link only, so none of their usage requirements reach the rest of rpcs3_emu (whose objects
+    # then keep their command lines and are not rebuilt). rpcs3_emu is static: they land after it
+    # on the core's link line.
+    set_source_files_properties("${_zerofg_adapter}"
+        DIRECTORY "${CMAKE_SOURCE_DIR}/rpcs3/Emu"
+        PROPERTIES
+            INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:zerofg_host,INTERFACE_INCLUDE_DIRECTORIES>;$<TARGET_PROPERTY:zerofg,INTERFACE_INCLUDE_DIRECTORIES>;$<TARGET_PROPERTY:fmt-header-only,INTERFACE_INCLUDE_DIRECTORIES>"
+            COMPILE_DEFINITIONS "ARMSX3_HAS_ZEROFG=1;FMT_HEADER_ONLY=1"
+            # Written to ZeroFG's and Xenia's conventions, and through the Vulkan headers' own
+            # macros (C casts) included here as ordinary headers: RPCS3's -Werror set stays
+            # warnings for this one file.
+            COMPILE_OPTIONS "-Wno-error;-Wno-old-style-cast")
+    target_link_libraries(rpcs3_emu PRIVATE "$<LINK_ONLY:zerofg>" "$<LINK_ONLY:zerofg_host>")
+endif()
+
 target_include_directories(armsx3-core PRIVATE
     ${CMAKE_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/rpcs3
@@ -118,7 +223,21 @@ target_link_libraries(armsx3-core
     3rdparty::libusb
     android
     log
+    # xmb-player.cpp's sound.
+    aaudio
 )
+
+# ---------------------------------------------------------------------------
+# ThinLTO (USE_LTO; android/build-variants.sh turns it on with ARMSX3_LTO=on)
+# ---------------------------------------------------------------------------
+#
+# rpcs3/Emu/CMakeLists.txt already compiles rpcs3_emu for LTO when USE_LTO is
+# on. The core is the link that runs the LTO backend, so it takes the property
+# too: its own sources join in, and its link line gets -flto=thin, which is what
+# makes the driver hand -O3 to the backend instead of leaving lld at -O2.
+if(USE_LTO)
+    set_target_properties(armsx3-core PROPERTIES INTERPROCEDURAL_OPTIMIZATION ON)
+endif()
 
 # ---------------------------------------------------------------------------
 # Profile-guided optimisation
@@ -144,8 +263,14 @@ set(ARMSX3_PGO_PROFILE "" CACHE FILEPATH "Merged .profdata, required when ARMSX3
 if(ARMSX3_PGO STREQUAL "generate")
     # -fprofile-generate on BOTH compile and link: the link is what pulls in the
     # profile runtime that writes the file.
+    #
+    # -disable-vp turns off value profiling (indirect-call targets and memop
+    # sizes). Its per-site lists ended up looping during a recording session in
+    # The Last of Us, which hung the profile write and, through it, the game's
+    # loading screen. Block counts are what PGO mostly uses. Use mode passes it
+    # too, so the profile and the build agree on having no value sites.
     foreach(pgo_target rpcs3_emu armsx3-core)
-        target_compile_options(${pgo_target} PRIVATE -fprofile-generate)
+        target_compile_options(${pgo_target} PRIVATE -fprofile-generate "SHELL:-mllvm -disable-vp")
         target_link_options(${pgo_target} PRIVATE -fprofile-generate)
     endforeach()
 
@@ -173,6 +298,7 @@ elseif(ARMSX3_PGO STREQUAL "use")
         # sibling project before, so treat age as a real risk, not a formality.
         target_compile_options(${pgo_target} PRIVATE
             -fprofile-use=${ARMSX3_PGO_PROFILE}
+            "SHELL:-mllvm -disable-vp"
             -Wno-error=profile-instr-out-of-date
             -Wno-error=profile-instr-unprofiled
             -Wno-profile-instr-out-of-date

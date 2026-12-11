@@ -3,6 +3,9 @@
 #include <cstring>
 #include "Utilities/JIT.h"
 #include "Utilities/date_time.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "Emu/Memory/vm.h"
 #include "Emu/Memory/vm_ptr.h"
 #include "Emu/Memory/vm_reservation.h"
@@ -321,6 +324,137 @@ static FORCE_INLINE bool rdata_fence()
 	return true;
 }
 
+#if defined(ARCH_ARM64)
+// A line another core is still writing, read with its second half landed and its first half not.
+//
+// The Cell and x86 both show another core's stores to one 128-byte line in the order they were
+// made, so a reader that sees a later part of the line written also sees the earlier parts. AArch64
+// promises no order between stores to two different cache lines, and its lines are 64 bytes, so
+// the two halves of a PS3 line can become visible in either order for a moment. A snapshot taken in
+// that moment matches memory as this core sees it, so the timestamp check and the second comparison
+// in GETLLAR both pass.
+//
+// Yakuza: Dead Souls froze on exactly that. Its command-patching SPURS task reads a ring of 32-byte
+// commands one 128-byte line at a time and takes a line as complete once its fourth entry is
+// non-zero. One GETLLAR caught a line with entries 2 and 3 written and entries 0 and 1 still zero.
+// The task moved past the line, then stopped at the first empty entry for good, and the jump in the
+// RSX command buffer that a later command would have released kept the GPU waiting, and the main
+// thread with it.
+//
+// A line whose bytes 32..63 are all zero while its second half holds data has that shape. Wait a
+// few microseconds, long enough for a store still in flight to land, and compare again. Lines this
+// SPU updates itself are left alone: an update that started from such a copy fails its PUTLLC and
+// retries anyway, and the SPURS control block, which every kernel updates constantly, often has
+// that shape.
+//
+// Only Yakuza: Dead Souls is known to need it, so only its five releases turn it on. The flag is
+// written whenever an SPU thread is created, before the game's SPU code runs, so GETLLAR reads one
+// bool, and the next game booted sets it again for itself.
+static atomic_t<bool> g_spu_getllar_settle{false};
+
+static bool spu_getllar_settle_title(std::string_view title)
+{
+	static constexpr std::string_view s_titles[] =
+	{
+		"BLUS30826"sv, "BLES01399"sv, "BLJM60316"sv, // disc
+		"NPUB31509"sv, "NPEB02034"sv, // PSN
+	};
+
+	return std::find(std::begin(s_titles), std::end(s_titles), title) != std::end(s_titles);
+}
+
+static thread_local u32 s_getllar_putllc_lines[4]{};
+static thread_local u32 s_getllar_putllc_next = 0;
+static thread_local u32 s_getllar_settled_addr = 0;
+static thread_local u32 s_getllar_settled_hash = 0;
+
+static FORCE_INLINE bool rdata_looks_half_landed(const spu_rdata_t& _data)
+{
+	const auto data = reinterpret_cast<const v128*>(_data);
+	return gv_testz(data[2] | data[3]) && !gv_testz((data[4] | data[5]) | (data[6] | data[7]));
+}
+
+static FORCE_INLINE bool rdata_updated_by_this_spu(u32 addr)
+{
+	return std::find(std::begin(s_getllar_putllc_lines), std::end(s_getllar_putllc_lines), addr) != std::end(s_getllar_putllc_lines);
+}
+
+static FORCE_INLINE void rdata_note_putllc_line(u32 addr)
+{
+	if (!rdata_updated_by_this_spu(addr))
+	{
+		s_getllar_putllc_lines[s_getllar_putllc_next++ % std::size(s_getllar_putllc_lines)] = addr;
+	}
+}
+
+static void rdata_settle_wait()
+{
+	u64 freq = 0;
+	asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+
+	// About 3 microseconds. A store waits for its cache line far less than that.
+	const u64 stop = utils::get_tsc() + std::max<u64>(freq / 333'333, 2);
+
+	while (utils::get_tsc() < stop)
+	{
+		utils::pause();
+	}
+}
+
+// The 3 microsecond wait above covered nearly every case, but Yakuza: Dead Souls still froze once
+// after an hour of play (tester log 62). gs_task, the task that reads the line, fetches its command
+// ring one 128-byte line at a time into LS 0x37780 and takes a line as complete once entry 3's first
+// word is non-zero. For that read the shape is exact: entry 3's first word set while an earlier
+// 32-byte entry is still all zero means the line is still being written, however long its first
+// half takes to land. That read is retried until the line is whole (up to 100 ms), instead of
+// trusting a fixed wait.
+static constexpr u32 c_gs_task_fetch_lsa = 0x37780;
+
+static FORCE_INLINE bool rdata_gs_line_in_flight(const spu_rdata_t& _data)
+{
+	u32 entry3 = 0;
+	std::memcpy(&entry3, _data + 96, sizeof(entry3));
+
+	if (!entry3)
+	{
+		// gs_task does not take the line yet
+		return false;
+	}
+
+	const auto data = reinterpret_cast<const v128*>(_data);
+	return gv_testz(data[0] | data[1]) || gv_testz(data[2] | data[3]) || gv_testz(data[4] | data[5]);
+}
+
+static thread_local bool s_gs_waiting = false;
+static thread_local u32 s_gs_wait_addr = 0;
+static thread_local u64 s_gs_wait_start = 0;
+
+static u64 rdata_tsc_to_ns(u64 ticks)
+{
+	u64 freq = 0;
+	asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	return freq ? ticks * 1'000'000'000 / freq : 0;
+}
+#endif
+
+#ifdef __APPLE__
+// God of War III's SPUs poll shared lines with PUTLLC stores that write back the data they read.
+// Under accurate reservations each such store still advanced the line's timestamp, which cancelled
+// every other poller's reservation, so on a Mac they failed about a million PUTLLC per 5 seconds.
+// For this game alone an unchanged write-back succeeds without touching the timestamp.
+static atomic_t<bool> g_spu_noop_putllc_keeps_reservation{false};
+
+static bool spu_noop_putllc_keeps_reservation_title(std::string_view title)
+{
+	static constexpr std::string_view s_titles[] =
+	{
+		"BCUS98111"sv, "BCES00510"sv, "BCES00799"sv, "BCJS37001"sv, "BCAS25003"sv, "BCKS15003"sv,
+	};
+
+	return std::find(std::begin(s_titles), std::end(s_titles), title) != std::end(s_titles);
+}
+#endif
+
 #if defined(ARCH_X64)
 static FORCE_INLINE void mov_rdata_avx(__m256i* dst, const __m256i* src)
 {
@@ -450,6 +584,38 @@ extern void mov_rdata(spu_rdata_t& _dst, const spu_rdata_t& _src)
 #endif
 }
 
+#ifdef __APPLE__
+// ARM can show a 128-byte line's later stores first; barriers between the pairs give x86's order
+extern void mov_rdata_ordered(spu_rdata_t& _dst, const spu_rdata_t& _src)
+{
+#if defined(ARCH_ARM64)
+	const u8* const src_b = reinterpret_cast<const u8*>(_src);
+	u8* const dst_b = reinterpret_cast<u8*>(_dst);
+
+	const uint8x16_t v0 = vld1q_u8(src_b + 0x00);
+	const uint8x16_t v1 = vld1q_u8(src_b + 0x10);
+	const uint8x16_t v2 = vld1q_u8(src_b + 0x20);
+	const uint8x16_t v3 = vld1q_u8(src_b + 0x30);
+	const uint8x16_t v4 = vld1q_u8(src_b + 0x40);
+	const uint8x16_t v5 = vld1q_u8(src_b + 0x50);
+	const uint8x16_t v6 = vld1q_u8(src_b + 0x60);
+	const uint8x16_t v7 = vld1q_u8(src_b + 0x70);
+	vst1q_u8(dst_b + 0x00, v0);
+	vst1q_u8(dst_b + 0x10, v1);
+	__asm__ volatile("dmb ishst" ::: "memory");
+	vst1q_u8(dst_b + 0x20, v2);
+	vst1q_u8(dst_b + 0x30, v3);
+	__asm__ volatile("dmb ishst" ::: "memory");
+	vst1q_u8(dst_b + 0x40, v4);
+	vst1q_u8(dst_b + 0x50, v5);
+	__asm__ volatile("dmb ishst" ::: "memory");
+	vst1q_u8(dst_b + 0x60, v6);
+	vst1q_u8(dst_b + 0x70, v7);
+#else
+	mov_rdata(_dst, _src);
+#endif
+}
+#endif
 #ifdef _MSC_VER
 __forceinline
 #endif
@@ -603,7 +769,7 @@ namespace vm
 	std::array<atomic_t<reservation_waiter_t, 128>, 1024> g_resrv_waiters_count{};
 }
 
-void do_cell_atomic_128_store(u32 addr, const void* to_write);
+void do_cell_atomic_128_store(u32 addr, const void* to_write, bool lock_rsx = true);
 
 extern thread_local u64 g_tls_fault_spu;
 
@@ -1715,7 +1881,7 @@ extern thread_local std::string(*g_tls_log_prefix)();
 
 void spu_thread::cpu_task()
 {
-#ifdef __APPLE__
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 	pthread_jit_write_protect_np(true);
 #endif
 	start_time = 0;
@@ -2142,6 +2308,14 @@ spu_thread::spu_thread(lv2_spu_group* group, u32 index, std::string_view name, u
 {
 	init_spu_decoder();
 
+#if defined(ARCH_ARM64)
+	g_spu_getllar_settle = spu_getllar_settle_title(Emu.GetTitleID());
+#endif
+
+#ifdef __APPLE__
+	g_spu_noop_putllc_keeps_reservation = spu_noop_putllc_keeps_reservation_title(Emu.GetTitleID());
+#endif
+
 	if (g_cfg.core.mfc_debug)
 	{
 		utils::memory_commit(vm::g_stat_addr + vm_offset(), SPU_LS_SIZE);
@@ -2206,6 +2380,14 @@ spu_thread::spu_thread(utils::serial& ar, lv2_spu_group* group)
 {
 	init_spu_decoder();
 
+#if defined(ARCH_ARM64)
+	g_spu_getllar_settle = spu_getllar_settle_title(Emu.GetTitleID());
+#endif
+
+#ifdef __APPLE__
+	g_spu_noop_putllc_keeps_reservation = spu_noop_putllc_keeps_reservation_title(Emu.GetTitleID());
+#endif
+
 	if (g_cfg.core.mfc_debug)
 	{
 		utils::memory_commit(vm::g_stat_addr + vm_offset(), SPU_LS_SIZE);
@@ -2224,6 +2406,19 @@ spu_thread::spu_thread(utils::serial& ar, lv2_spu_group* group)
 	range_lock = vm::alloc_range_lock();
 
 	serialize_common(ar);
+
+#ifdef __APPLE__
+	// The shuffle countdown is not saved, and without it a queued command never runs after a load
+	if (mfc_size && g_cfg.core.mfc_transfers_shuffling)
+	{
+		mfc_queued_ops_timeout = g_cfg.core.mfc_shuffling_instructions;
+
+		if (g_cfg.core.spu_decoder != spu_decoder_type::llvm)
+		{
+			state += cpu_flag::pending;
+		}
+	}
+#endif
 
 	raddr = ::narrow<u32>(ar.pop<u64>());
 
@@ -2326,6 +2521,37 @@ void spu_thread::push_snr(u32 number, u32 value)
 	const u32 event_bit = SPU_EVENT_S1 >> (number & 1);
 	const bool bitor_bit = !!((snr_config >> number) & 1);
 
+	// Upstream gives the SPU time to react to a signal (Elad, d86d677f2 and 3a3ba6139): after a push
+	// to an SPU that was waiting it spin-yields until that SPU wakes, up to 500 us, and then waits 3 us
+	// more on every push. Cheap on a desktop, where a thread wakes in a few microseconds. Not on a
+	// phone, where a wake takes tens of microseconds and longer when the cores are clocked down or
+	// hot: Sonic '06 signals its SPUs about 2,900 times a second, and the main PPU thread spent that
+	// waiting, holding the game under 60 fps (Odin 3, 11-05).
+	//
+	// What the waiting protects against is the game's flicker, RPCS3 #4122: an overwrite-mode SNR
+	// written again while it still holds a value the SPU has not read, so the SPU job feeding the
+	// geometry loses its signal. That needs waiting only then. Before an overwrite-mode push into a
+	// register that is still full, the SPU gets the same 500 us to read it; a register that is already
+	// empty, the usual case, costs nothing. This is the in-code form of WaitForSPUsToEmptySNRs, Elad's
+	// own canary patch for the game, which canary_patches.yml bundles for the US dump; here it covers
+	// every dump and every game.
+	//
+	// ARMSX3_SNR_WAKE_WAIT=1 in driver_env.txt restores upstream's waits instead, for an A/B. Read on
+	// first use, during a game, after driver_env.txt has been applied.
+	static const bool s_wake_wait = []
+	{
+		const char* env = std::getenv("ARMSX3_SNR_WAKE_WAIT");
+		return env && *env == '1';
+	}();
+
+	if (!s_wake_wait && !bitor_bit && channel->get_count())
+	{
+		for (u64 time = get_system_time(), current = time; channel->get_count() && !is_stopped() && current - time < 500; current = get_system_time())
+		{
+			std::this_thread::yield();
+		}
+	}
+
 	// Lock event channel in case it needs event notification
 	ch_events.atomic_op([](ch_events_t& ev)
 	{
@@ -2333,15 +2559,15 @@ void spu_thread::push_snr(u32 number, u32 value)
 	});
 
 	// Check corresponding SNR register settings
-	const u32 old_spu_pc = this->pc; 
+	const u32 old_spu_pc = this->pc;
 	auto push_state = channel->push(value, bitor_bit);
 
 	if (push_state.old_count < push_state.count)
 	{
 		set_events(event_bit);
 
-		// Wait until the thread wakes up (SPU wakes up immediately on realhW)
-		if (push_state.notify)
+		// Wait until the thread wakes up (SPU wakes up immediately on realhW): see s_wake_wait
+		if (s_wake_wait && push_state.notify)
 		{
 			for (u64 time = get_system_time(), current = time; state & cpu_flag::wait && old_spu_pc == atomic_storage<u32>::load(this->pc) && current - time < 500; current = get_system_time())
 			{
@@ -2366,7 +2592,16 @@ void spu_thread::push_snr(u32 number, u32 value)
 
 	// Configueable SPU head start (compnesation)
 	// SPU wakes up immediately on realhW and is faster than PPU
-	thread_ctrl::wait_for_accurate(g_cfg.core.spu_mmio_delay_enabled ? +g_cfg.core.spu_mmio_delay : 3);
+	// Only where a game's settings ask for the MMIO delay (Blitz: The League II's database entry, for
+	// one), or with upstream's waits back on: see s_wake_wait.
+	if (g_cfg.core.spu_mmio_delay_enabled)
+	{
+		thread_ctrl::wait_for_accurate(+g_cfg.core.spu_mmio_delay);
+	}
+	else if (s_wake_wait)
+	{
+		thread_ctrl::wait_for_accurate(3);
+	}
 }
 
 void spu_thread::push_in_mbox(u32 value)
@@ -2861,67 +3096,6 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 		}
 	}
 
-	// Code-sized transfers, which is how a SPURS workload would arrive.
-	//
-	// The previous version of this filtered on lsa >= 0x30000 and capped at 64 lines -- and the cap
-	// filled inside one second on top-of-LS polling noise (0x3f600/0x3f700 descriptors, 0x3f800
-	// save area), leaving no visibility afterwards. That is a blind spot, not evidence: Borderlands
-	// 2's wake-up lives at pc 0x32038 and NO block is ever built at or above 0x30000 across five
-	// captures, so the code never RUNS, but whether it is ever FETCHED was never actually observed.
-	//
-	// Filter by size instead. A workload image is kilobytes; the polling descriptors are 0x80. This
-	// keeps the budget for transfers that could plausibly be code, wherever they land.
-	// The two SPURS control-block bytes that differ from x86, tracked over time.
-	//
-	// Captured at the same instant x86 issues the overlay GET, its control block differs from ours
-	// at exactly two of 128 bytes: +0x73 (the idle bitmap, which merely says WHICH kernel is
-	// running -- 0x17 here vs 0x1d there, both four-idle-one-running, so not a cause) and +0x04,
-	// where we hold 0x01 and x86 holds 0x00. +0x24 is 0x01 on both, so these read as parallel
-	// per-slot fields and we have an extra one set.
-	//
-	// The two snapshots came from different lifecycle moments, so a single comparison cannot say
-	// whether our 0x01 is a stuck flag or a normal transient. Logging it on CHANGE answers that
-	// without another round trip: a value that is set once and never clears while the kernels spin
-	// for minutes is a stuck flag, and a stuck per-workload flag would explain why selection never
-	// picks the workload whose overlay contains the wake-up.
-	if (_this && _this->spurs_addr && _this->spurs_addr < 0xfffffff0 && vm::check_addr(_this->spurs_addr, vm::page_readable, 0x80)) [[unlikely]]
-	{
-		// Key on (control block, +0x04) and log each combination once.
-		//
-		// The first attempt packed +0x04 together with +0x73 and shared one last-value across every
-		// SPU. Both were wrong: +0x73 is the idle bitmap and churns constantly as kernels rotate, so
-		// it ate the whole budget while +0x04 never moved; and the two SPURS groups have DIFFERENT
-		// control blocks (PhysWISE 0x1866b80, CompPatch 0x1867b80), so sampling each thread's own
-		// spurs_addr against one shared previous value made unrelated blocks look like transitions.
-		// Keying on the address and the byte of interest survives both.
-		static atomic_t<u32> s_ctl_n{0};
-		static shared_mutex s_ctl_mtx;
-		static std::array<u64, 32> s_ctl_seen{};
-
-		const u8* const ctl = static_cast<const u8*>(vm::base(_this->spurs_addr));
-		const u64 key = (u64{_this->spurs_addr} << 8) | ctl[0x04];
-
-		bool fresh = false;
-		{
-			std::lock_guard lock(s_ctl_mtx);
-
-			const u32 n = s_ctl_n.load();
-
-			if (n < 32 && std::find(s_ctl_seen.begin(), s_ctl_seen.begin() + n, key) == s_ctl_seen.begin() + n)
-			{
-				s_ctl_seen[n] = key;
-				s_ctl_n.store(n + 1);
-				fresh = true;
-			}
-		}
-
-		if (fresh)
-		{
-			spu_log.warning("SPURS ctl: block=0x%08x +0x04=0x%02x (+0x73=0x%02x) thread='%s'",
-				_this->spurs_addr, ctl[0x04], ctl[0x73], *_this->spu_tname.load());
-		}
-	}
-
 	// Registers at the last DMA both hosts issue in common.
 	//
 	// The overlay loader at pc=0x0451c pulls a job in as ten chunks, byte-identical on both hosts,
@@ -2986,24 +3160,32 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 		// port-20 job at 0x32038, which is in neither range.
 		const u64 shape = lsa;
 
-		bool fresh = false;
+		// Look without the lock first: entries are only appended, each written before the count
+		// that publishes it, so the first `seen` are safe to read. Only a destination not seen yet
+		// takes the lock. Taking it on every GET that passed the filter queued the SPU threads on it.
+		const u32 seen = s_shapes.load();
+
+		if (seen < 64 && std::find(s_shape.begin(), s_shape.begin() + seen, shape) == s_shape.begin() + seen)
 		{
-			std::lock_guard lock(s_shape_mtx);
-
-			const u32 n = s_shapes.load();
-
-			if (n < 64 && std::find(s_shape.begin(), s_shape.begin() + n, shape) == s_shape.begin() + n)
+			bool fresh = false;
 			{
-				s_shape[n] = shape;
-				s_shapes.store(n + 1);
-				fresh = true;
-			}
-		}
+				std::lock_guard lock(s_shape_mtx);
 
-		if (fresh)
-		{
-			spu_log.warning("SPU code-sized GET: lsa=0x%05x eal=0x%08x size=0x%x tag=%u thread='%s'",
-				lsa, eal, args.size, +args.tag, *_this->spu_tname.load());
+				const u32 n = s_shapes.load();
+
+				if (n < 64 && std::find(s_shape.begin(), s_shape.begin() + n, shape) == s_shape.begin() + n)
+				{
+					s_shape[n] = shape;
+					s_shapes.store(n + 1);
+					fresh = true;
+				}
+			}
+
+			if (fresh)
+			{
+				spu_log.warning("SPU code-sized GET: lsa=0x%05x eal=0x%08x size=0x%x tag=%u thread='%s'",
+					lsa, eal, args.size, +args.tag, *_this->spu_tname.load());
+			}
 		}
 	}
 
@@ -3072,8 +3254,18 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 		{
 			auto& spu = static_cast<spu_thread&>(*_this->group->threads[_this->group->threads_map[index]]);
 
+#ifdef __APPLE__
+			if (offset < SPU_LS_SIZE) // LS access
+			{
+				if (offset + args.size > SPU_LS_SIZE)
+				{
+					fmt::throw_exception("MMIO DMA out of range! (cmd=[%s])", args);
+				}
+
+#else
 			if (offset + args.size <= SPU_LS_SIZE) // LS access
 			{
+#endif
 				// redirect access
 				if (auto ptr = spu.ls + offset; is_get)
 					src = ptr;
@@ -3153,6 +3345,14 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 		// Leave those transfers to fault like any other access, as upstream does.
 		const auto game_handles_faults = [&]() -> bool
 		{
+#if defined(__APPLE__) || defined(__ANDROID__)
+			// A raw SPU command issued by a PPU over MMIO has no spu_thread, and vm::get would throw
+			if (!_this)
+			{
+				return false;
+			}
+
+#endif
 			const auto area = vm::get(vm::any, eal);
 
 			if (!area)
@@ -3231,7 +3431,12 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 
 	rsx::reservation_lock<false, 1> rsx_lock(eal, args.size, !is_get && (g_cfg.video.strict_rendering_mode || (g_cfg.core.rsx_fifo_accuracy && !g_cfg.core.spu_accurate_dma && eal < rsx::constants::local_mem_base)));
 
+#ifdef __APPLE__
+	// Make 128-byte GET & PUT atomic by default (fast check)
+	if (!is_get || g_cfg.core.spu_accurate_dma || u64{eal & 127} + args.size - 128 == 0)  [[unlikely]]
+#else
 	if (!is_get || g_cfg.core.spu_accurate_dma)  [[unlikely]]
+#endif
 	{
 		perf_meter<"ADMA_GET"_u64> perf_get = perf_;
 		perf_meter<"ADMA_PUT"_u64> perf_put = perf_;
@@ -3261,7 +3466,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 
 		for (u32 size = args.size, size0; is_get; size -= size0, dst += size0, src += size0, eal += size0)
 		{
-			size0 = std::min<u32>(128 - (eal & 127), std::min<u32>(size, 128));
+			size0 = std::min<u32>(128 - (eal & 127), size);
 
 			for (u64 i = 0;; [&]()
 			{
@@ -3385,16 +3590,30 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			}
 		}
 
+#ifdef __APPLE__
+		if (eal >= RAW_SPU_BASE_ADDR)
+		{
+			// Cannot use accurate DMA path
+		}
+		// Make 128 byte PUT atomic
+		// Plus MGS4 specific accuracy improvement: this is not a hack, it is selective accuracy improvement
+		else if (g_cfg.core.spu_accurate_dma || ((eal & 127) == 0 && (args.size == 128 || args.lsa == 0xb100) && ~args.cmd & MFC_LIST_MASK)) [[unlikely]]
+#else
 		if (g_cfg.core.spu_accurate_dma) [[unlikely]]
+#endif
 		{
 			for (u32 size0, size = args.size;; size -= size0, dst += size0, src += size0, eal += size0)
 			{
-				size0 = std::min<u32>(128 - (eal & 127), std::min<u32>(size, 128));
+				size0 = std::min<u32>(128 - (eal & 127), size);
 
+#ifdef __APPLE__
+				if (size0 == 128u)
+#else
 				if (size0 == 128u && g_cfg.core.accurate_cache_line_stores)
+#endif
 				{
 					// As atomic as PUTLLUC
-					do_cell_atomic_128_store(eal, src);
+					do_cell_atomic_128_store(eal, src, false);
 
 					if (size == size0)
 					{
@@ -3408,7 +3627,11 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 				auto& res = vm::reservation_acquire(eal);
 
 				// Lock each bit corresponding to a byte being written, using some free space in reservation memory
+#ifdef __APPLE__
+				auto* bits = utils::bless<atomic_t<u128>>(vm::g_reservations + (vm::reservation_slot_offset(eal) + 16));
+#else
 				auto* bits = utils::bless<atomic_t<u128>>(vm::g_reservations + ((eal & 0xff80) / 2 + 16));
+#endif
 
 				// Get writing mask
 				const u128 wmask = (~u128{} << (eal & 127)) & (~u128{} >> (127 - ((eal + size0 - 1) & 127)));
@@ -3852,6 +4075,14 @@ plain_access:
 	}
 	}
 
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+	// ARM lets later loads pass this GET's plain loads, which x86 never allows
+	if (is_get)
+	{
+		atomic_fence_acquire();
+	}
+
+#endif
 	if (g_cfg.core.mfc_debug && _this)
 	{
 		auto& dump = _this->mfc_history[_this->mfc_dump_idx++ % spu_thread::max_mfc_dump_idx];
@@ -4619,6 +4850,20 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 				// Keep the first comparison's loads ahead of the timestamp check below
 				atomic_fence_acquire();
 
+#ifdef __APPLE__
+				if (g_spu_noop_putllc_keeps_reservation.observe())
+				{
+					// Nothing is stored, so an unchanged timestamp after the second comparison is enough
+					if (res == rtime && cmp_rdata(rdata, vm::_ref<spu_rdata_t>(addr)) && rdata_fence() && res == rtime)
+					{
+						raddr = 0; // Disable notification
+						return true;
+					}
+
+					return false;
+				}
+#endif
+
 				if (res == rtime && cmp_rdata(rdata, vm::_ref<spu_rdata_t>(addr)) && res.compare_and_swap_test(rtime, rtime + 128))
 				{
 					raddr = 0; // Disable notification
@@ -4670,7 +4915,11 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 		{
 			if (addr - spurs_addr <= 0x80)
 			{
+#ifdef __APPLE__
+				mov_rdata_ordered(*vm::_ptr<spu_rdata_t>(addr), to_write);
+#else
 				mov_rdata(*vm::_ptr<spu_rdata_t>(addr), to_write);
+#endif
 				res += 64;
 				return true;
 			}
@@ -4787,6 +5036,37 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 				return ok;
 			}
 
+#ifdef __APPLE__
+			// A store that changes one 16-byte chunk commits with a 16-byte compare-and-swap under the
+			// range lock, then rereads the line. Any other chunk changed since the comparison means a
+			// plain store raced it, so the swap is undone and the store fails as the full lock would.
+			if (diff16_pos != umax)
+			{
+				vm::range_lock<128>(range_lock, addr, 128);
+
+				u128 expected = *cast_as_const(rdata, diff16_pos);
+
+				if (!cmp_rdata(rdata, super_data) || !atomic_storage<u128>::compare_exchange(*cast_as(super_data, diff16_pos), expected, *cast_as_const(to_write, diff16_pos)))
+				{
+					range_lock->release(0);
+					return false;
+				}
+
+				if (cmp_rdata(to_write, super_data))
+				{
+					range_lock->release(0);
+					return true;
+				}
+
+				u128 committed = *cast_as_const(to_write, diff16_pos);
+				const bool undone = atomic_storage<u128>::compare_exchange(*cast_as(super_data, diff16_pos), committed, *cast_as_const(rdata, diff16_pos));
+				range_lock->release(0);
+
+				// Not undone means a later store already replaced the chunk, so the commit stood
+				return !undone;
+			}
+
+#endif
 			// Full lock (heavyweight)
 			// TODO: vm::check_addr
 			vm::writer_lock lock(addr, range_lock);
@@ -4803,7 +5083,11 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 				}
 				else
 				{
+#ifdef __APPLE__
+					mov_rdata_ordered(super_data, to_write);
+#else
 					mov_rdata(super_data, to_write);
+#endif
 					return true;
 				}
 			}
@@ -4892,12 +5176,12 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 	}
 }
 
-void do_cell_atomic_128_store(u32 addr, const void* to_write)
+void do_cell_atomic_128_store(u32 addr, const void* to_write, bool lock_rsx)
 {
 	perf_meter<"STORE128"_u64> perf0;
 
 	const auto cpu = get_current_cpu_thread();
-	rsx::reservation_lock rsx_lock(addr, 128);
+	rsx::reservation_lock rsx_lock(addr, 128, lock_rsx && g_cfg.core.rsx_accurate_res_access);
 
 	u64 shared_mem = vm::g_shmem[addr >> 16];
 
@@ -4908,7 +5192,11 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write)
 
 	{
 		auto& sdata = *vm::get_super_ptr<spu_rdata_t>(addr);
+#ifdef __APPLE__
+		auto& res = *utils::bless<atomic_t<u128>>(vm::g_reservations + vm::reservation_slot_offset(addr));
+#else
 		auto& res = *utils::bless<atomic_t<u128>>(vm::g_reservations + (addr & 0xff80) / 2);
+#endif
 
 		if (std::memcmp(static_cast<const u8*>(to_write), &sdata, 16) == 0 && std::memcmp(static_cast<const u8*>(to_write) + 64, &sdata[64], 16) == 0)
 		{
@@ -4997,7 +5285,11 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write)
 
 		if (!g_cfg.core.spu_accurate_reservations)
 		{
+#ifdef __APPLE__
+			mov_rdata_ordered(sdata, *static_cast<const spu_rdata_t*>(to_write));
+#else
 			mov_rdata(sdata, *static_cast<const spu_rdata_t*>(to_write));
+#endif
 			vm::reservation_acquire(addr) += 32;
 		}
 		else if (cpu->state & cpu_flag::pause)
@@ -5019,7 +5311,11 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write)
 			}
 
 			vm::writer_lock lock(addr, spu ? spu->range_lock : nullptr);
+#ifdef __APPLE__
+			mov_rdata_ordered(sdata, *static_cast<const spu_rdata_t*>(to_write));
+#else
 			mov_rdata(sdata, *static_cast<const spu_rdata_t*>(to_write));
+#endif
 			vm::reservation_acquire(addr) += 32;
 		}
 
@@ -5027,7 +5323,11 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write)
 		{
 			cpu_thread::suspend_all<+2>(cpu, {}, [&]
 			{
+#ifdef __APPLE__
+				mov_rdata_ordered(sdata, *static_cast<const spu_rdata_t*>(to_write));
+#else
 				mov_rdata(sdata, *static_cast<const spu_rdata_t*>(to_write));
+#endif
 			});
 
 			vm::reservation_acquire(addr) += 32;
@@ -5047,7 +5347,11 @@ void spu_thread::do_putlluc(const spu_mfc_cmd& args)
 {
 	const ppu_watch_putll_report watch_report_{*this, args.eal, "PUTLLUC"};
 
+#ifdef __APPLE__
+	perf_meter<"PUTLLUC"_u64> perf0(nullptr);
+#else
 	perf_meter<"PUTLLUC"_u64> perf0;
+#endif
 
 	const u32 addr = args.eal & -128;
 
@@ -5437,6 +5741,122 @@ u32 spu_thread::get_mfc_completed() const
 	return ch_tag_mask & ~mfc_fence;
 }
 
+// How long an SPU busy-waits on an unchanged reservation line before it is made to sleep in the
+// OS instead (the "Don't be stubborn" check in the GETLLAR path).
+//
+// Upstream's limit is 400'000 timer ticks, written for x86, whose TSC runs near 3 GHz: about
+// 0.13 ms. perf_meter reads cntvct_el0 on ARM, and every device in our logs runs that counter far
+// slower: 19.2 MHz on every Snapdragon, 13 MHz on every MediaTek. Read raw, 400'000 ticks is 21 ms on
+// a Snapdragon and 31 ms on a Dimensity, so an SPU that chose to spin on an idle line kept a core
+// busy that long before it slept, and with SPURS handing out work every frame (16-33 ms) an idle SPU
+// on a phone could spin from one job to the next without ever sleeping. busy_wait() already
+// converts its cycle counts for this counter (util/asm.hpp); this limit was missed. Converted here
+// to the ~0.13 ms it means on x86.
+//
+// ARMSX3_GETLLAR_RAW_TICKS=1 in driver_env.txt keeps the raw 400'000, for an A/B. Read on first use,
+// which is during a game, after driver_env.txt has been applied.
+static u64 getllar_spin_limit_ticks()
+{
+	static const u64 s_ticks = []() -> u64
+	{
+		constexpr u64 x86_ticks = 400'000;
+		constexpr u64 x86_tsc_hz = 3'000'000'000;
+
+		const char* env = std::getenv("ARMSX3_GETLLAR_RAW_TICKS");
+
+		if (env && *env && *env != '0')
+		{
+			spu_log.notice("GETLLAR: an SPU spins at most the raw %u ticks before sleeping (ARMSX3_GETLLAR_RAW_TICKS)", x86_ticks);
+			return x86_ticks;
+		}
+
+#ifdef ARCH_ARM64
+		const u64 freq = utils::get_tsc_freq();
+
+		if (freq && freq < x86_tsc_hz)
+		{
+			const u64 ticks = std::max<u64>(x86_ticks * freq / x86_tsc_hz, 1);
+			spu_log.notice("GETLLAR: an SPU spins at most %u ticks (%u us at %u Hz) before sleeping", ticks, ticks * 1'000'000 / freq, freq);
+			return ticks;
+		}
+#endif
+
+		return x86_ticks;
+	}();
+
+	return s_ticks;
+}
+
+// How close together two GETLLARs of one unchanged line must come for the spin detection in the
+// GETLLAR path to call them a loop at all, rather than a poll between pieces of real work.
+//
+// Upstream's window is 5'000 timer ticks ("large time window is intentional"), the same x86 unit
+// as getllar_spin_limit_ticks: about 1.7 us on a 3 GHz TSC, but 260 us read on cntvct_el0 at
+// 19.2 MHz and 385 us at 13 MHz. That counted an SPU polling a line between hundreds of
+// microseconds of real work as spinning. While the spin limit was also read raw (21 ms) such a loop
+// was rarely made to sleep, so it hardly mattered; with the limit converted to 0.13 ms, it is
+// sent to sleep in the middle of its work, which costs the game that SPU's throughput. Converted
+// after testers on the 8 Elite saw some games run 5-10% slower with the converted limit while
+// others gained (Web of Shadows halved its CPU).
+//
+// Converted the same way, with a 5 us floor: one pass of a genuine spin is slower on a phone than on
+// a desktop, so the bare conversion would risk missing real spins, and work between polls runs to
+// tens of microseconds at least. ARMSX3_GETLLAR_RAW_TICKS=1 keeps the raw window too.
+static u64 getllar_loop_window_ticks()
+{
+	static const u64 s_ticks = []() -> u64
+	{
+		constexpr u64 x86_ticks = 5'000;
+		constexpr u64 x86_tsc_hz = 3'000'000'000;
+		constexpr u64 floor_us = 5;
+
+		const char* env = std::getenv("ARMSX3_GETLLAR_RAW_TICKS");
+
+		if (env && *env && *env != '0')
+		{
+			return x86_ticks;
+		}
+
+#ifdef ARCH_ARM64
+		const u64 freq = utils::get_tsc_freq();
+
+		if (freq && freq < x86_tsc_hz)
+		{
+			const u64 ticks = std::max<u64>({x86_ticks * freq / x86_tsc_hz, freq * floor_us / 1'000'000, 1});
+			spu_log.notice("GETLLAR: GETLLARs of one line count as a spin when they come within %u ticks (%u us at %u Hz)", ticks, ticks * 1'000'000 / freq, freq);
+			return ticks;
+		}
+#endif
+
+		return x86_ticks;
+	}();
+
+	return s_ticks;
+}
+
+// Counts the spins the limit above ends, for a line in the log every ten seconds or more.
+static atomic_t<u32> s_getllar_spins_ended{0};
+static atomic_t<u64> s_getllar_spins_report_us{0};
+
+static void note_getllar_spin_ended()
+{
+	s_getllar_spins_ended++;
+
+	const u64 now = get_system_time();
+	const u64 last = s_getllar_spins_report_us.load();
+
+	if (!last)
+	{
+		s_getllar_spins_report_us.compare_and_swap(0, now);
+		return;
+	}
+
+	if (now - last >= 10'000'000 && s_getllar_spins_report_us.compare_and_swap_test(last, now))
+	{
+		spu_log.notice("GETLLAR: %u spins on an unchanged line gave way to sleep in %.1f s", s_getllar_spins_ended.exchange(0), (now - last) / 1'000'000.);
+	}
+}
+
 u32 evaluate_spin_optimization(std::span<u8> stats, u64 evaluate_time, const cfg::uint<0, 100>& wait_percent, bool inclined_for_responsiveness = false)
 {
 	ensure(stats.size() >= 2 && stats.size() <= 16);
@@ -5661,8 +6081,9 @@ bool spu_thread::process_mfc_cmd()
 
 						if ([&]() -> bool
 						{
-							// Validation that it is indeed GETLLAR spinning (large time window is intentional)
-							if (last_getllar_addr != addr || last_getllar_gpr1 != gpr[1]._u32[3] || perf0.get() - last_gtsc >= 5'000 || (interrupts_enabled && ch_events.load().mask))
+							// Validation that it is indeed GETLLAR spinning (large time window is intentional,
+							// in this machine's timer ticks: see getllar_loop_window_ticks)
+							if (last_getllar_addr != addr || last_getllar_gpr1 != gpr[1]._u32[3] || perf0.get() - last_gtsc >= getllar_loop_window_ticks() || (interrupts_enabled && ch_events.load().mask))
 							{
 								// Seemingly not
 								getllar_busy_waiting_switch = umax;
@@ -5762,7 +6183,8 @@ bool spu_thread::process_mfc_cmd()
 								}
 							}
 							// Don't be stubborn, force operating sleep if too much time has passed
-							else if (getllar_busy_waiting_switch == 1 && perf0.get() > getllar_evaluate_time && perf0.get() - getllar_evaluate_time >= 400'000)
+							// (in this machine's timer ticks: see getllar_spin_limit_ticks)
+							else if (getllar_busy_waiting_switch == 1 && perf0.get() > getllar_evaluate_time && perf0.get() - getllar_evaluate_time >= getllar_spin_limit_ticks())
 							{
 								// Hidden value to force busy waiting
 								if (!g_cfg.core.spu_getllar_spin_optimization_disabled)
@@ -5770,6 +6192,7 @@ bool spu_thread::process_mfc_cmd()
 									spu_log.trace("SPU wait for 0x%x", addr);
 									getllar_wait_time[(addr % SPU_LS_SIZE) / 128].front() = 1;
 									getllar_busy_waiting_switch = 0;
+									note_getllar_spin_ended();
 								}
 							}
 
@@ -5935,6 +6358,44 @@ bool spu_thread::process_mfc_cmd()
 		u64 ntime = 0;
 		rsx::reservation_lock rsx_lock(addr, 128);
 
+#if defined(ARCH_ARM64)
+		// See rdata_gs_line_in_flight()
+		const bool gs_fetch = g_spu_getllar_settle.observe() && (ch_mfc_cmd.lsa & 0x3ff80) == c_gs_task_fetch_lsa && addr != spurs_addr;
+		bool gs_checked = false;
+
+		// True while gs_task's line is still being written and worth reading again
+		const auto gs_line_wait = [&]() -> bool
+		{
+			if (!rdata_gs_line_in_flight(rdata))
+			{
+				s_gs_waiting = false;
+				return false;
+			}
+
+			const u64 now = utils::get_tsc();
+
+			if (!s_gs_waiting || s_gs_wait_addr != addr)
+			{
+				s_gs_waiting = true;
+				s_gs_wait_addr = addr;
+				s_gs_wait_start = now;
+
+				// Nothing on the RSX side should wait on this line while its first half lands
+				rsx_lock.unlock();
+			}
+
+			if (rdata_tsc_to_ns(now - s_gs_wait_start) < 100'000'000 && !is_stopped())
+			{
+				return true;
+			}
+
+			s_gs_waiting = false;
+			spu_log.warning("GETLLAR: line 0x%x was still incomplete after %u ms; taken as it is (pc 0x%x)", addr, rdata_tsc_to_ns(now - s_gs_wait_start) / 1'000'000, pc);
+			return false;
+		};
+
+	getllar_reread:
+#endif
 		for (u64 i = 0; i != umax; [&]()
 		{
 			if (state & cpu_flag::pause)
@@ -5999,6 +6460,40 @@ bool spu_thread::process_mfc_cmd()
 				continue;
 			}
 
+#if defined(ARCH_ARM64)
+			if (gs_fetch)
+			{
+				// See rdata_gs_line_in_flight()
+				if (gs_line_wait())
+				{
+					continue;
+				}
+
+				gs_checked = true;
+			}
+			// See rdata_looks_half_landed()
+			else if (g_spu_getllar_settle.observe() && rdata_looks_half_landed(rdata) && addr != spurs_addr && !rdata_updated_by_this_spu(addr))
+			{
+				const u32 hash = compute_rdata_hash32(rdata);
+
+				// A line that kept this shape through one wait is taken as it is until it changes
+				if (s_getllar_settled_addr != addr || s_getllar_settled_hash != hash)
+				{
+					rdata_settle_wait();
+					atomic_fence_acquire();
+
+					if (vm::reservation_acquire(addr) != ntime || !cmp_rdata(rdata, data))
+					{
+						// It was still being written: read it again
+						continue;
+					}
+
+					s_getllar_settled_addr = addr;
+					s_getllar_settled_hash = hash;
+				}
+			}
+#endif
+
 			if (i >= 15 && g_cfg.core.perf_report) [[unlikely]]
 			{
 				perf_log.warning("GETLLAR: took too long: %u", i);
@@ -6006,6 +6501,14 @@ bool spu_thread::process_mfc_cmd()
 
 			break;
 		}
+
+#if defined(ARCH_ARM64)
+		// A read taken while every thread was suspended skips the checks in the loop
+		if (gs_fetch && !gs_checked && gs_line_wait())
+		{
+			goto getllar_reread;
+		}
+#endif
 
 		raddr = addr;
 		rtime = ntime;
@@ -6028,6 +6531,14 @@ bool spu_thread::process_mfc_cmd()
 
 	case MFC_PUTLLC_CMD:
 	{
+#if defined(ARCH_ARM64)
+		// See rdata_looks_half_landed()
+		if (g_spu_getllar_settle.observe())
+		{
+			rdata_note_putllc_line(ch_mfc_cmd.eal & -128);
+		}
+#endif
+
 		// Avoid logging useless commands if there is no reservation
 		const bool dump = g_cfg.core.mfc_debug && raddr;
 
@@ -7542,7 +8053,12 @@ s64 spu_thread::get_ch_value(u32 ch)
 						{
 							set_lr = true;
 						}
+#ifdef __APPLE__
+						// Weakly ordered host: fence like the other reservation-lost checks
+						else if (!cmp_rdata(_this->rdata, *_this->resrv_mem) && rdata_fence())
+#else
 						else if (!cmp_rdata(_this->rdata, *_this->resrv_mem))
+#endif
 						{
 							auto& wait_addrs = _this->raddr_busy_wait_addr;
 
@@ -8210,7 +8726,7 @@ bool spu_thread::stop_and_signal(u32 code)
 		state += cpu_flag::stop + cpu_flag::wait + cpu_flag::ret;
 		set_status_npc();
 
-		status_npc.notify_one();
+		status_npc.notify_all();
 
 		int_ctrl[2].set(SPU_INT2_STAT_SPU_STOP_AND_SIGNAL_INT);
 		check_state();
@@ -9285,3 +9801,402 @@ DECLARE(spu_thread::g_raw_spu_ctr){};
 DECLARE(spu_thread::g_raw_spu_id){};
 DECLARE(spu_thread::g_spu_work_count){};
 DECLARE(spu_thread::g_spu_waiters_by_value){};
+
+// The Last of Us: restart a job list the game is waiting on when nothing else will.
+//
+// Naughty Dog's SPURS policy module (one workload per job manager) takes jobs from a queue in main
+// memory. The job manager object starts with the module's own address and size; word 2 is the
+// current queue, 0x30 + 4 * queue that queue's entry array, and 0x40 + 16 * queue its counters:
+// halfword 0 is the end of what the PPU has published, halfword 1 the next entry to claim,
+// halfwords 2..7 the job each SPU is running (0xffff none). An entry is 8 bytes; the halfword at +2
+// says what it is (0 empty, 1 job, 2 wait until the counter at the address in the second word
+// reaches 0, 3 skip, 4 switch queue). A wait's counter is {u16 count, u8 workload, u8 ready}.
+//
+// The module goes idle when it reaches an empty entry or an unfinished wait: it swaps its workload's
+// SPURS ready count to 0, claims once more, and puts the count back only if that finds work. What
+// restarts it is the job that takes a wait's counter to 0, which swaps the named workload's ready
+// count to the counter's ready value. Appending an entry wakes nobody, and while the main thread
+// waits on a list it only spins on the cursor (0xe51058 in 1.11).
+//
+// On phones the module can run into the part of a list the main thread has not written yet, go
+// idle there, and miss the restart: the list then holds work (a job, or a wait whose counter is
+// already 0) with its ready count at 0, no SPU in it and no signal pending, and the main thread
+// waits on it forever. Every such freeze a tester hit was job manager 3 (ARMSX3-88 to 102.log); one
+// came 3 h into a session on the build that restarts them, and the list moved on 0.6 s later.
+//
+// So the VBlank thread looks for exactly that state, gated on what makes it unambiguous: a PPU thread
+// spinning in the game's wait loop for this very job manager (its address and r7 as it last parked;
+// the loop is found by its code, so a version without it gets nothing). The game only waits on a
+// list it has built and started. Held for 500 ms, the workload gets its ready count back: the
+// counter's ready value for a finished wait that names it, 8 otherwise. A list the game is still
+// building is never touched; kicking one of those froze the game (ARMSX3-98.log).
+//
+// Uncharted 3 runs the same job manager. Its freeze (BCUS98233 1.19, ARMSX3-108.log, a minute into
+// the first level) had the main thread parked at 0xd51e10 with writer_lock samples at +0x20, +0x30,
+// +0x44 and +0x54 from there, the same offsets as The Last of Us' 0xe51088 -> 0xe510a8/b8/cc/dc,
+// while the SPURS kernels polled and the RSX sat idle with no work queued.
+namespace
+{
+	struct alignas(16) nd_ready16
+	{
+		u8 count[16];
+	};
+
+	struct nd_resume_state
+	{
+		u32 spurs = 0;
+		u32 jobman = 0;
+		u32 cursor = 0;
+		u32 entry = 0;
+		u64 since = 0;
+		u64 last_resume = 0;
+		u32 resumes = 0;
+	};
+
+	nd_resume_state s_nd_resume[16]{};
+	u32 s_nd_resume_logs = 0;
+
+	bool nd_readable(u32 addr, u32 size)
+	{
+		return addr && vm::check_addr(addr, vm::page_readable, size);
+	}
+
+	// The main thread's wait for a job list: reload the job manager into r7, then spin while the
+	// smallest of the claim cursor and the SPU markers is below the target (1.11: 0xe51058..0xe510e4).
+	constexpr u32 c_nd_wait_loop[] =
+	{
+		0x7ffffb78, // mr r31,r31
+		0x80ff0000, // lwz r7,0(r31)
+		0x7d233a14, // add r9,r3,r7
+		0x39290040, // addi r9,r9,0x40
+		0x79290020, // clrldi r9,r9,32
+		0xa0090002, // lhz r0,2(r9)
+		0x7c2004ac, // lwsync
+		0x5400043e, // clrlwi r0,r0,16
+		0xa1690004, // lhz r11,4(r9)
+		0x7f8b0040, // cmplw cr7,r11,r0
+	};
+
+	constexpr u32 c_nd_wait_loop_size = 0x8c;
+
+	u32 s_nd_wait_loop = 0;
+	u64 s_nd_wait_loop_scanned = 0;
+
+	bool nd_is_wait_loop(u32 addr)
+	{
+		if (!nd_readable(addr, sizeof(c_nd_wait_loop)))
+		{
+			return false;
+		}
+
+		for (u32 i = 0; i < std::size(c_nd_wait_loop); i++)
+		{
+			if (vm::read32(addr + i * 4) != c_nd_wait_loop[i])
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	// Where the wait loop is, or 0. Searched in the executable once, again at most every 30 s while missing.
+	u32 nd_wait_loop(u64 now)
+	{
+		if (s_nd_wait_loop && nd_is_wait_loop(s_nd_wait_loop))
+		{
+			return s_nd_wait_loop;
+		}
+
+		s_nd_wait_loop = 0;
+
+		if (s_nd_wait_loop_scanned && now - s_nd_wait_loop_scanned < 30'000'000)
+		{
+			return 0;
+		}
+
+		s_nd_wait_loop_scanned = now;
+
+		for (u32 page = 0x10000; page < 0x2000000 && !s_nd_wait_loop; page += 0x1000)
+		{
+			if (!nd_readable(page, 0x1000))
+			{
+				continue;
+			}
+
+			const auto words = vm::_ptr<const be_t<u32>>(page);
+
+			for (u32 i = 0; i < 0x400; i++)
+			{
+				if (words[i] == c_nd_wait_loop[0] && nd_is_wait_loop(page + i * 4))
+				{
+					s_nd_wait_loop = page + i * 4;
+					break;
+				}
+			}
+		}
+
+		static bool s_reported = false;
+
+		if (s_nd_wait_loop)
+		{
+			spu_log.notice("Naughty Dog job manager resume: the main thread's wait loop is at 0x%x", s_nd_wait_loop);
+		}
+		else if (!s_reported)
+		{
+			s_reported = true;
+			spu_log.warning("Naughty Dog job manager resume: the main thread's wait loop was not found, so nothing will be resumed");
+		}
+
+		return s_nd_wait_loop;
+	}
+
+	// The id of the PPU thread waiting on this job manager, or 0. Its address and r7 are the ones it
+	// last parked with; it parks in the loop many times a second while SPUs are busy (writer_lock samples).
+	u32 nd_waiter_of(u32 loop, u32 jm)
+	{
+		u32 waiter = 0;
+
+		idm::select<named_thread<ppu_thread>>([&](u32 id, ppu_thread& ppu)
+		{
+			if (!waiter && ppu.cia - loop < c_nd_wait_loop_size && static_cast<u32>(ppu.gpr[7]) == jm)
+			{
+				waiter = id;
+			}
+		});
+
+		return waiter;
+	}
+
+	bool nd_title()
+	{
+		static constexpr std::string_view ids[] =
+		{
+			// The Last of Us
+			"BCUS98174", "BCES01584", "BCES01585", "BCJS37010", "BCAS20270", "NPUA80960", "NPEA00435", "NPHA80243", "NPJA00096",
+			// Uncharted 3: Drake's Deception, Game of the Year edition and demo
+			"BCUS98233", "BCES01175", "BCES01176", "BCJS37004", "BCAS25009", "BCUS99086", "BCES01670", "BCES01692", "BCAS25014", "NPUA70183",
+		};
+
+		const std::string& id = Emu.GetTitleID();
+		return std::find(std::begin(ids), std::end(ids), id) != std::end(ids);
+	}
+
+	// Every SPURS instance an SPU thread is running the kernel for
+	u32 nd_spurs_list(u32 (&out)[4])
+	{
+		u32 n = 0;
+
+		idm::select<named_thread<spu_thread>>([&](u32, spu_thread& spu)
+		{
+			const u32 s = spu.spurs_addr;
+
+			if (!s || s == 0u - 0x80 || n >= 4 || std::find(out, out + n, s) != out + n)
+			{
+				return;
+			}
+
+			out[n++] = s;
+		});
+
+		return n;
+	}
+
+	// The job manager a workload runs, or 0 when it is not one of these
+	u32 nd_jobman_of(u32 spurs, u32 wid)
+	{
+		const u32 info = spurs + 0xb00 + wid * 0x20;
+
+		if (!nd_readable(info, 0x20) || vm::read8(spurs + 0x80 + wid) != 2)
+		{
+			return 0;
+		}
+
+		const u32 pm = static_cast<u32>(vm::read64(info));
+		const u32 jm = static_cast<u32>(vm::read64(info + 8)) & -16;
+
+		if (!pm || !nd_readable(jm & -128, 128) || vm::read32(jm) != pm || vm::read32(jm + 4) != vm::read32(info + 0x10) || vm::read32(jm + 8) > 3)
+		{
+			return 0;
+		}
+
+		return jm;
+	}
+}
+
+// Called by the VBlank thread; see the note above the namespace.
+void spu_nd_job_manager_resume()
+{
+	static u64 s_next = 0;
+
+	const u64 now = get_system_time();
+
+	if (now < s_next)
+	{
+		return;
+	}
+
+	s_next = now + 100'000;
+
+	if (!nd_title())
+	{
+		return;
+	}
+
+	if (!Emu.IsRunning())
+	{
+		// Nothing moves while the game is paused: start counting again afterwards
+		for (auto& st : s_nd_resume)
+		{
+			st = {};
+		}
+
+		return;
+	}
+
+	const u32 loop = nd_wait_loop(now);
+
+	u32 spurs_list[4]{};
+	const u32 count = nd_spurs_list(spurs_list);
+
+	for (u32 si = 0; si < count; si++)
+	{
+		const u32 spurs = spurs_list[si];
+
+		if (!nd_readable(spurs, 0x80) || !nd_readable(spurs + 0xb00, 0x200))
+		{
+			continue;
+		}
+
+		for (u32 wid = 0; wid < 16; wid++)
+		{
+			auto& st = s_nd_resume[wid];
+			const u32 jm = nd_jobman_of(spurs, wid);
+
+			u32 cursor = 0;
+			u32 entry = 0;
+			u32 ready = 8;
+			u32 waiter = 0;
+			bool parked = false;
+
+			if (jm && loop)
+			{
+				const u32 queue = vm::read32(jm + 8);
+				const u32 arr = vm::read32(jm + 0x30 + queue * 4);
+				const u32 ctr = jm + 0x40 + queue * 16;
+				cursor = vm::read16(ctr + 2);
+
+				bool busy = false;
+
+				for (u32 i = 2; i < 8; i++)
+				{
+					busy |= vm::read16(ctr + i * 2) != 0xffff;
+				}
+
+				// No SPU in the workload, ready count 0, no signal pending
+				const bool idle = !busy && vm::read8(spurs + wid) == 0 && (vm::read8(spurs + 0x20 + wid) & 0xf) == 0 &&
+					!((+vm::read16(spurs + 0x70) >> (15 - wid)) & 1);
+
+				const u32 ea = arr + cursor * 8;
+
+				if (idle && nd_readable(ea, 8))
+				{
+					entry = vm::read32(ea + 4);
+
+					switch (vm::read32(ea) & 0xffff)
+					{
+					case 1: // job
+					case 3: // skip
+					case 4: // switch queue
+					{
+						parked = true;
+						break;
+					}
+					case 2: // wait, once its counter is done
+					{
+						if (nd_readable(entry, 4) && vm::read16(entry) == 0)
+						{
+							parked = true;
+
+							if (vm::read8(entry + 2) == wid && vm::read8(entry + 3))
+							{
+								// What the counter's own decrement would have set
+								ready = vm::read8(entry + 3);
+							}
+						}
+
+						break;
+					}
+					default:
+					{
+						break;
+					}
+					}
+
+					// Only a list the game is waiting on: it has been built and started
+					if (parked)
+					{
+						waiter = nd_waiter_of(loop, jm);
+						parked = waiter != 0;
+					}
+				}
+			}
+
+			if (!parked || st.spurs != spurs || st.jobman != jm || st.cursor != cursor || st.entry != entry)
+			{
+				if (st.resumes && s_nd_resume_logs < 64)
+				{
+					s_nd_resume_logs++;
+					spu_log.success("Naughty Dog job manager 0x%x (wid %u) moved on from entry 0x%x, %u ms after it parked there (%u resume(s))",
+						st.jobman, wid, st.cursor, (now - st.since) / 1000, st.resumes);
+				}
+
+				st = {};
+
+				if (parked)
+				{
+					st.spurs = spurs;
+					st.jobman = jm;
+					st.cursor = cursor;
+					st.entry = entry;
+					st.since = now;
+				}
+
+				continue;
+			}
+
+			if (now - st.since < 500'000 || now - st.last_resume < 1'000'000 || st.resumes >= 5)
+			{
+				continue;
+			}
+
+			if (s_nd_resume_logs < 64)
+			{
+				s_nd_resume_logs++;
+				spu_log.warning("Naughty Dog job manager 0x%x (wid %u) parked on entry 0x%x (0x%x) for %u ms with work there, while PPU 0x%x waits on it. Setting its ready count to %u.",
+					jm, wid, cursor, entry, (now - st.since) / 1000, waiter, ready);
+			}
+
+			// Under the line's reservation, and only if nothing has set the count meanwhile
+			const bool done = vm::reservation_op<true>(st, vm::_ptr_base<nd_ready16, u32>::make(spurs), [&](nd_ready16& r)
+			{
+				if (r.count[wid])
+				{
+					return false;
+				}
+
+				r.count[wid] = static_cast<u8>(ready);
+				return true;
+			});
+
+			st.last_resume = now;
+			st.resumes++;
+
+			if (!done && s_nd_resume_logs < 64)
+			{
+				s_nd_resume_logs++;
+				spu_log.warning("Naughty Dog job manager 0x%x (wid %u): the ready count changed before the resume, left as it is", jm, wid);
+			}
+		}
+	}
+}

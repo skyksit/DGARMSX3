@@ -333,10 +333,14 @@ fun PadTab(state: MutableState<Settings>) {
                         },
                     )
                 }
-                // Taking the pad over on USB is the only way to reach a PlayStation controller's
-                // motors when the platform's own vibrator for it does nothing. It claims the
-                // pad's single HID interface, so input has to come through us too -- which is
-                // why it is a switch and not something done quietly on the user's behalf.
+            }
+            // Taking the pad over on USB is the only way to reach a PlayStation controller's
+            // motors when the platform's own vibrator for it does nothing, and a DualShock 3's
+            // button pressure. It claims the pad's single HID interface, so input has to come
+            // through us too -- which is why it is a switch and not something done quietly on the
+            // user's behalf. Shown while it is on even with no controller listed: a DualShock 3 it
+            // drives has no Android input device left, and the switch is how to give it back.
+            if (pads.isNotEmpty() || com.armsx2.input.UsbRumble.takeover) {
                 ToggleRow(
                     str("pad.usbTakeover.label"),
                     com.armsx2.input.UsbRumble.takeover,
@@ -850,6 +854,21 @@ fun PadTab(state: MutableState<Settings>) {
                 onChange = { TouchControls.setMultiTouchRadius(it / 100f) },
             )
             SettingsDivider()
+            // One travel for every touch stick: how far the thumb moves for full tilt. Longer
+            // leaves more of the drag for walking and slow aiming (ported from ARMSX2). The Stick
+            // Feel settings above shape the tilt it gives, as they do a controller's.
+            IntSliderRow(
+                label = str("pad.stickTravel.label"),
+                value = TouchControls.stickTravelPercent.intValue,
+                min = TouchControls.STICK_TRAVEL_MIN,
+                max = TouchControls.STICK_TRAVEL_MAX,
+                description = str("pad.stickTravel.description"),
+                valueFormatter = { "${it}%" },
+                onReset = if (TouchControls.stickTravelPercent.intValue != 100) ({ TouchControls.setStickTravelPercent(100) }) else null,
+                notDefault = TouchControls.stickTravelPercent.intValue != 100,
+                onChange = { TouchControls.setStickTravelPercent(it) },
+            )
+            SettingsDivider()
             // L1/L2/R1/R2 touch areas cut to their artwork: without it the shoulder squares and
             // their multi-touch circles reach far past the wide sprites.
             ToggleRow(
@@ -1353,6 +1372,76 @@ internal fun GyroSection(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        // SIXAXIS's level pose (issue #280): upright and facing the player unless set, and then the pose
+        // the player held the device in when they pressed this (Sixaxis.captureNeutral). Read from the
+        // device's own sensors, so it works here and in the pause menu alike.
+        val neutralSet = remember { mutableStateOf(com.armsx2.input.Sixaxis.neutralIsSet()) }
+        val neutralNote = remember { mutableStateOf<String?>(null) }
+        val neutralFailed = str("pad.sixaxisNeutral.failed")
+        val setNeutral: () -> Unit = {
+            com.armsx2.input.Sixaxis.captureNeutral(ctx) { ok ->
+                neutralSet.value = com.armsx2.input.Sixaxis.neutralIsSet()
+                neutralNote.value = if (ok) null else neutralFailed
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(rowAura())
+                .clickable(onClick = setNeutral)
+                .controllerFocusable(controllerId = "pad-sixaxis-neutral", onConfirm = setNeutral)
+                .padding(horizontal = 6.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    str("pad.sixaxisNeutral.label"),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    neutralNote.value ?: str("pad.sixaxisNeutral.description"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                if (neutralSet.value) str("pad.sixaxisNeutral.custom") else str("pad.sixaxisNeutral.upright"),
+                color = Colors.pasx2_blue,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        if (neutralSet.value) {
+            val resetNeutral: () -> Unit = {
+                com.armsx2.input.Sixaxis.resetNeutral()
+                neutralSet.value = false
+                neutralNote.value = null
+            }
+            Spacer(Modifier.height(6.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(rowAura())
+                    .clickable(onClick = resetNeutral)
+                    .controllerFocusable(controllerId = "pad-sixaxis-neutral-reset", onConfirm = resetNeutral)
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    str("pad.sixaxisNeutral.reset"),
+                    color = Colors.pasx2_blue,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
         val gyroMode = ControllerMappings.gyroModeScope(editSerial)
         SegmentedRow(
             label = str("pad.gyro.mode.label"),

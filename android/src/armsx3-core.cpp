@@ -9,6 +9,8 @@
 #include "Crypto/sha1.h"
 #include "Emu/Audio/Cubeb/CubebBackend.h"
 #include "Emu/Cell/Modules/cellAudio.h"
+#include "Emu/Cell/Modules/cellSysutilAvc2.h"
+#include "Emu/Audio/audio_utils.h"
 #include "Emu/RSX/VK/VKFrameGen.h"
 #include "Emu/Audio/Oboe/OboeBackend.h"
 #include "Emu/Audio/Null/NullAudioBackend.h"
@@ -38,8 +40,11 @@
 #include "Emu/RSX/Overlays/overlay_utils.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/rsx_frame_dump.h"
+#include "Emu/RSX/vertical_stretch.h"
 #include "Emu/RSX/GL/GLGSRender.h"
 #include "Emu/RSX/VK/VKGSRender.h"
+#include "Emu/RSX/VK/VKProgramPipeline.h"
+#include "Emu/RSX/VK/ZeroFG/VKZeroFG.h"
 #include "Emu/RSX/Core/RSXRendererFactory.h"
 #include "Emu/savestate_utils.hpp"
 // patch_engine, needed by the precompile path before ppu_load_exec.
@@ -224,40 +229,99 @@ cfg_input_configurations g_cfg_input_configs;
 LOG_CHANNEL(armsx3_android, "ANDROID");
 
 #ifdef ARMSX3_PGO_GENERATE
+#include <unistd.h>
+#include <cstdio>
+
 // PGO instrumentation support. Present only in a -DARMSX3_PGO=generate build.
 //
 // The profile runtime defaults to writing "default.profraw" relative to the
 // process working directory, which on Android is / and is not writable, so an
 // instrumented build otherwise plays a whole session and produces nothing.
-// %p expands to the pid so several runs do not overwrite each other.
+// One file per process, named by pid, so several runs do not overwrite each other.
 extern "C" void __llvm_profile_set_filename(const char*);
 extern "C" int __llvm_profile_write_file(void);
 
+static std::mutex g_pgo_mutex;
+static std::string g_pgo_dir;
+
 static void pgo_set_output_path()
 {
-    const std::string dir = g_android_cache_dir + "/pgo";
-    fs::create_path(dir);
-
-    const std::string pattern = dir + "/armsx3-%p.profraw";
-    __llvm_profile_set_filename(pattern.c_str());
-    armsx3_android.success("PGO: writing profiles to %s", pattern);
+    std::lock_guard lock(g_pgo_mutex);
+    g_pgo_dir = g_android_cache_dir + "pgo";
+    fs::create_path(g_pgo_dir);
+    armsx3_android.success("PGO: writing profiles to %s/armsx3-%d.profraw", g_pgo_dir, ::getpid());
 }
 
 // Counters live in memory until the runtime writes them, and that normally
 // happens at exit. This process is routinely killed rather than exited (the OOM
 // killer took it repeatedly during this work), so waiting for exit loses the
 // session. Flushed when the app is backgrounded instead, which is a point the
-// user reaches deliberately and which happens before any kill.
-static void pgo_flush()
+// user reaches deliberately and which happens before any kill, and every minute
+// from a thread of its own, so a crash or a kill costs a minute at most.
+//
+// Every write goes to a fresh temporary file that then replaces the profile.
+// Writing to the profile itself would add to it: the runtime opens it for
+// appending ("ab" in compiler-rt's getFileObject) and truncates it only once,
+// when the name is first set, so each write would append another snapshot of
+// all the counters so far, and merging sums everything a file holds. Everything
+// before the last write would count once per write. The mutex keeps the
+// backgrounding flush and the timer off the file at the same time.
+//
+// The backgrounding flush runs on the UI thread, so it passes wait = false and
+// skips its write when the timer's write is still going: a write that never
+// finishes would otherwise freeze the screen as well.
+static void pgo_flush(bool quiet = false, bool wait = true)
 {
-    if (__llvm_profile_write_file() == 0)
+    std::unique_lock lock(g_pgo_mutex, std::defer_lock);
+
+    if (wait)
     {
-        armsx3_android.success("PGO: profile written");
+        lock.lock();
+    }
+    else if (!lock.try_lock())
+    {
+        armsx3_android.warning("PGO: a profile write is already running, skipped this one");
+        return;
+    }
+
+    if (g_pgo_dir.empty())
+    {
+        return;
+    }
+
+    const std::string path = fmt::format("%s/armsx3-%d.profraw", g_pgo_dir, ::getpid());
+    const std::string temp = path + ".tmp";
+
+    ::unlink(temp.c_str());
+    __llvm_profile_set_filename(temp.c_str());
+
+    if (__llvm_profile_write_file() == 0 && ::rename(temp.c_str(), path.c_str()) == 0)
+    {
+        if (!quiet)
+        {
+            armsx3_android.success("PGO: profile written to %s", path);
+        }
     }
     else
     {
-        armsx3_android.error("PGO: failed to write profile");
+        armsx3_android.error("PGO: failed to write profile %s", path);
     }
+}
+
+static void pgo_start_periodic_flush()
+{
+    static std::once_flag s_started;
+    std::call_once(s_started, []
+    {
+        std::thread([]
+        {
+            while (true)
+            {
+                std::this_thread::sleep_for(std::chrono::minutes(1));
+                pgo_flush(true);
+            }
+        }).detach();
+    });
 }
 #endif
 
@@ -366,6 +430,35 @@ extern "C" void _armsx3_setLogcatLevel(int level) {
 // Owned by RSXThread.cpp. Setting it makes the next present hand its frame to
 // GSFrameBase::take_screenshot.
 extern atomic_t<bool> g_user_asked_for_screenshot;
+
+// Owned by RSXThread.cpp. Setting it makes the next present write the Vulkan driver pipeline
+// cache to disk; the generation counts completed writes.
+extern atomic_t<bool> g_flush_pipeline_cache_requested;
+extern atomic_t<u64> g_pipeline_cache_flush_generation;
+
+// Set while _armsx3_pause() is on its way into a pause, which the cache write below can stretch
+// to over half a second, so the surface-loss worker does not take that pause for its own.
+static std::atomic<bool> g_app_pause_in_flight;
+
+// The driver pipeline cache is otherwise only written when the renderer is destroyed, which a
+// process killed while in the background (swiped away from recents, reclaimed for memory) never
+// reaches: every pipeline compiled in that session then has to be compiled again next time,
+// which is stutter. Ask the running renderer to write it at its next flip, before pausing, and
+// wait a bounded time for it. Not serviced in time, the request stays armed for the next flip.
+// Vulkan only: no other renderer services the request. Contributed by k1r4ct (PR #220).
+static void flush_pipeline_cache_before_pause(int max_wait_ms) {
+  if (!Emu.IsRunning() || g_cfg.video.renderer != video_renderer::vulkan) {
+    return;
+  }
+
+  const u64 before = g_pipeline_cache_flush_generation;
+  g_flush_pipeline_cache_requested = true;
+
+  for (int waited = 0; waited < max_wait_ms && g_pipeline_cache_flush_generation == before;
+       waited += 5) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
 
 static constexpr u32 kThumbMaxEdge = 320;
 
@@ -515,6 +608,11 @@ static bool armsx3_write_frame(const std::string &path) {
   out.write(rgba.data(), rgba.size());
   return true;
 }
+
+// Every frame the game has presented (GraphicsFrame::flip), the frames RPCS3's performance overlay
+// counts for its framerate. Only ever counts up: the app takes the frames between two of its own
+// readings over the time between them, as the overlay does, for the second screen's FPS.
+static std::atomic<u64> g_presented_frames{0};
 
 struct GraphicsFrame : GSFrameBase {
   mutable ANativeWindow *activeNativeWindow = nullptr;
@@ -682,6 +780,7 @@ struct GraphicsFrame : GSFrameBase {
       const u64 now = get_system_time();
 
       m_frames_since_log++;
+      g_presented_frames.fetch_add(1, std::memory_order_relaxed);
 
       if (!m_fps_window_start) {
         m_fps_window_start = now;
@@ -904,6 +1003,10 @@ static std::pair<std::string, std::u32string> g_strings[] = {
     MAKE_STRING(RSX_OVERLAYS_TROPHY_PLATINUM,
                 "You have earned a platinum trophy.\n%0"),
     MAKE_STRING(RSX_OVERLAYS_COMPILING_SHADERS, "Compiling shaders"),
+    MAKE_STRING(RSX_OVERLAYS_COMPILING_SHADERS_TITLE, "Shader Compilation"),
+    MAKE_STRING(RSX_OVERLAYS_COMPILING_SHADERS_VULKAN, "Building base variant %0..."),
+    MAKE_STRING(RSX_OVERLAYS_COMPILING_SHADERS_OPENGL_BUILD, "Building variant %0..."),
+    MAKE_STRING(RSX_OVERLAYS_COMPILING_SHADERS_OPENGL_LINK, "Linking variant %0..."),
     MAKE_STRING(RSX_OVERLAYS_COMPILING_PPU_MODULES, "Compiling PPU Modules"),
     MAKE_STRING(RSX_OVERLAYS_COMPILING_SPU_CODE, "Compiling SPU Code"),
     MAKE_STRING(RSX_OVERLAYS_MSG_DIALOG_YES, "Yes"),
@@ -1086,6 +1189,7 @@ static std::pair<std::string, std::u32string> g_strings[] = {
                 "Select to create a new entry"),
     MAKE_STRING(CELL_SAVEDATA_SAVE_CONFIRMATION,
                 "Do you want to save this data?"),
+    MAKE_STRING(CELL_SAVEDATA_SAVE, "Do you want to save this data?\n\n%0"),
     MAKE_STRING(CELL_SAVEDATA_DELETE_CONFIRMATION,
                 "Do you really want to delete this data?\n\n%0"),
     MAKE_STRING(CELL_SAVEDATA_DELETE_SUCCESS,
@@ -1174,6 +1278,11 @@ static std::pair<std::string, std::u32string> g_strings[] = {
                 "Reject game invitation from %0?"),
     MAKE_STRING(HOME_MENU_FRIENDS_REJECT_GAME_INVITE, "Reject Invitation"),
     MAKE_STRING(HOME_MENU_FRIENDS_NEXT_LIST, "Next list"),
+    MAKE_STRING(HOME_MENU_VOICE_CHAT, "Voice Chat"),
+    MAKE_STRING(HOME_MENU_VOICE_CHAT_ENABLE, "Enable Voice Chat"),
+    MAKE_STRING(HOME_MENU_VOICE_CHAT_MIC_VOLUME, "Microphone Volume"),
+    MAKE_STRING(HOME_MENU_VOICE_CHAT_MUTE_PLAYER, "Mute %0"),
+    MAKE_STRING(HOME_MENU_VOICE_CHAT_NO_PLAYERS, "No other players in the voice chat"),
     MAKE_STRING(HOME_MENU_SETTINGS, "Settings"),
     MAKE_STRING(HOME_MENU_SETTINGS_SAVE, "Save custom configuration?"),
     MAKE_STRING(HOME_MENU_SETTINGS_SAVE_BUTTON, "Save"),
@@ -1192,6 +1301,7 @@ static std::pair<std::string, std::u32string> g_strings[] = {
     MAKE_STRING(HOME_MENU_SETTINGS_AUDIO_TIME_STRETCHING_THRESHOLD,
                 "Time Stretching Threshold"),
     MAKE_STRING(HOME_MENU_SETTINGS_VIDEO, "Video"),
+    MAKE_STRING(HOME_MENU_SETTINGS_VIDEO_RENDERER, "Graphics Renderer"),
     MAKE_STRING(HOME_MENU_SETTINGS_VIDEO_VSYNC, "VSync"),
     MAKE_STRING(HOME_MENU_SETTINGS_VIDEO_FRAME_LIMIT, "Frame Limit"),
     MAKE_STRING(HOME_MENU_SETTINGS_VIDEO_ANISOTROPIC_OVERRIDE,
@@ -1199,7 +1309,6 @@ static std::pair<std::string, std::u32string> g_strings[] = {
     MAKE_STRING(HOME_MENU_SETTINGS_VIDEO_OUTPUT_SCALING, "Output Scaling"),
     MAKE_STRING(HOME_MENU_SETTINGS_VIDEO_RCAS_SHARPENING,
                 "FidelityFX CAS Sharpening Intensity"),
-    MAKE_STRING(HOME_MENU_SETTINGS_VIDEO_RENDERER, "Graphics Renderer"),
     MAKE_STRING(HOME_MENU_SETTINGS_VIDEO_RESOLUTION_SCALE_PERCENT,
                 "Resolution Scale"),
     MAKE_STRING(HOME_MENU_SETTINGS_VIDEO_RESOLUTION_SCALE_THRESHOLD,
@@ -1340,6 +1449,8 @@ static std::pair<std::string, std::u32string> g_strings[] = {
     MAKE_STRING(HOME_MENU_TROPHY_SORT_GRADE, "Sort: Grade"),
     MAKE_STRING(AUDIO_MUTED, "Audio muted"),
     MAKE_STRING(AUDIO_UNMUTED, "Audio unmuted"),
+    MAKE_STRING(VOICE_CHAT_MIC_MUTED, "Voice chat microphone muted"),
+    MAKE_STRING(VOICE_CHAT_MIC_UNMUTED, "Voice chat microphone unmuted"),
     MAKE_STRING(AUDIO_CHANGED, "Volume changed to %0"),
     MAKE_STRING(PROGRESS_DIALOG_PROGRESS, "Progress:"),
     MAKE_STRING(PROGRESS_DIALOG_PROGRESS_ANALYZING, "Progress: analyzing..."),
@@ -1394,13 +1505,8 @@ static std::pair<std::string, std::u32string> g_strings[] = {
     MAKE_STRING(SAVESTATE_FAILED_DUE_TO_MISSING_SPU_SETTING,
                 "SaveState failed: turn on Allow save states in the Performance "
                 "settings, then try again."),
-    // dgplayer: these ids had no entry, so every lookup logged "missing from g_strings" -- once per
-    // frame for the shader compile notice. Text is the desktop one (rpcs3qt/localized_emu.h).
-    MAKE_STRING(RSX_OVERLAYS_COMPILING_SHADERS_TITLE, "Shader Compilation"),
-    MAKE_STRING(RSX_OVERLAYS_COMPILING_SHADERS_VULKAN, "Building base variant %0..."),
-    MAKE_STRING(RSX_OVERLAYS_COMPILING_SHADERS_OPENGL_BUILD, "Building variant %0..."),
-    MAKE_STRING(RSX_OVERLAYS_COMPILING_SHADERS_OPENGL_LINK, "Linking variant %0..."),
-    MAKE_STRING(CELL_SAVEDATA_SAVE, "Save"),
+    // Upstream's home menu and Big Picture Mode strings. Neither screen is reached on Android today,
+    // but an id left out of this table reads as an empty string wherever it does turn up.
     MAKE_STRING(HOME_MENU_SETTINGS_SYSTEM_START_BIG_PICTURE_MODE, "Open Big Picture Mode On Boot"),
     MAKE_STRING(HOME_MENU_TROPHY_SYNC_TROPHIES, "Sync trophies"),
     MAKE_STRING(HOME_MENU_TROPHY_SYNCING_TROPHIES, "Syncing..."),
@@ -1409,7 +1515,7 @@ static std::pair<std::string, std::u32string> g_strings[] = {
     MAKE_STRING(BIG_PICTURE_MODE_TITLE, "Big Picture Mode"),
     MAKE_STRING(BIG_PICTURE_MENU_GAMES, "Games"),
     MAKE_STRING(BIG_PICTURE_MENU_EXIT, "Exit Big Picture Mode"),
-    MAKE_STRING(BIG_PICTURE_NO_GAMES_FOUND, "No games found.\nAdd games in the main RPCS3 window."),
+    MAKE_STRING(BIG_PICTURE_NO_GAMES_FOUND, "No games found.\nAdd games to ARMSX3's library first."),
     MAKE_STRING(BIG_PICTURE_LOADING, "Loading games..."),
     MAKE_STRING(BIG_PICTURE_GAME_DETAILS_START, "Start"),
     MAKE_STRING(BIG_PICTURE_HINT_BACK, "Back"),
@@ -3793,6 +3899,19 @@ extern "C" const char *_armsx3_takeGameError() {
   return result.c_str();
 }
 
+// True once, the first time a game pipeline fails on Qualcomm's own driver (VKProgramPipeline.cpp,
+// program::try_link): its draws are skipped, and the app suggests a Turnip driver, which creates
+// them. Once per app run. Takes no lock.
+extern "C" bool _armsx3_takeDriverHint() {
+  static std::atomic<bool> given = false;
+  return vk::g_driver_hint_pending.exchange(false, std::memory_order_relaxed) &&
+         !given.exchange(true, std::memory_order_relaxed);
+}
+
+// True once ZeroFG, switched on, cannot run this session (VKZeroFG::Unavailable): the app then
+// stops asking the display for its highest refresh. Takes no lock.
+extern "C" bool _armsx3_zeroFgUnavailable() { return VKZeroFG::Unavailable(); }
+
 // Which real portals the game's USB scan took, as bits (1 Skylanders, 2 Infinity, 4 Dimensions): the
 // Portal panel shows the emulated one for any the app opened that the core could not take.
 extern "C" s32 _armsx3_usbPassedThrough() {
@@ -4016,6 +4135,46 @@ extern "C" const char *_armsx3_rpcnGetFriends() {
   return result.c_str();
 }
 
+// In-game voice chat (cellSysutilAvc2 over RPCN P2P, upstream #19883 by FlexBy420), for the in-game
+// menus: the other players a game's voice chat has, and muting them or our own microphone. Upstream
+// does this in the RSX home menu, which this app does not show.
+//
+// The players as JSON: [{"npid":"a","muted":false}]. Empty when no game is running or the game has
+// no voice chat going.
+extern "C" const char *_armsx3_voiceChatMembers() {
+  static thread_local std::string result;
+  result = "[";
+
+  if (!Emu.IsStopped()) {
+    for (const auto &member : cellSysutilAvc2GetVoiceChatMembers()) {
+      if (result.size() > 1) result += ",";
+      fmt::append(result, R"({"npid":"%s","muted":%s})", json_escape(member.npid),
+                  member.muted ? "true" : "false");
+    }
+  }
+
+  result += "]";
+  return result.c_str();
+}
+
+extern "C" void _armsx3_voiceChatSetMemberMuted(const char *npid, bool muted) {
+  if (npid && !Emu.IsStopped()) cellSysutilAvc2SetVoiceChatMemberMuting(npid, muted);
+}
+
+// Whether our microphone is muted for voice chat. Lasts while the game runs, as upstream's shortcut.
+extern "C" bool _armsx3_voiceChatMicMuted() {
+  if (Emu.IsStopped()) return false;
+  const auto fxo = g_fxo->try_get<audio::audio_fxo>();
+  return fxo && fxo->voice_chat_mic_muted;
+}
+
+// Flips it, with upstream's "microphone muted/unmuted" message on screen. Returns the new state.
+extern "C" bool _armsx3_voiceChatToggleMic() {
+  if (Emu.IsStopped() || !g_fxo->try_get<audio::audio_fxo>()) return false;
+  audio::toggle_voice_chat_mic_mute();
+  return _armsx3_voiceChatMicMuted();
+}
+
 // Game invites received and not yet used, as JSON: [{"id":1,"from":"a","subject":"...","body":"..."}].
 //
 // A game sends an invite through RPCN with its own session data in it (only the game can make one,
@@ -4196,6 +4355,15 @@ extern "C" const char *_armsx3_rpcnDeleteTrophies() {
 // home/<user>/rpcs3_avatar, which sceNp reads whenever a game asks for the player's picture. These
 // hand the picker what RPCS3's avatar_selection_dialog takes from it.
 
+// Whether the core has its folders yet. Every avatar lookup goes through the VFS config, which
+// refuses an empty config dir and ends the app, and the XMB's welcome notice and RPCN column ask
+// at launch, which can be before _armsx3_initialize (11-08, the first launch after an install
+// closed the app). Until then the calls below answer "nothing yet"; the UI waits for the core
+// before asking, so this only guards a caller that does not.
+static bool avatar_folders_ready() {
+  return !fs::get_config_dir().empty();
+}
+
 // {"userDir", "selected", "default", "builtin": [path], "avatars": [{"path", "usable"}]}.
 //
 // Builtin is the firmware's own user icons, the ones a PS3 offers when a user picks a picture; the
@@ -4204,6 +4372,10 @@ extern "C" const char *_armsx3_rpcnDeleteTrophies() {
 // be decrypted, so the picker leaves it out and counts it.
 extern "C" const char *_armsx3_avatarList() {
   static thread_local std::string result;
+
+  if (!avatar_folders_ready()) {
+    return "";
+  }
 
   const std::string user = Emu.GetUsr();
   const std::string icon_dir = g_cfg_vfs.get_dev_flash() + "vsh/resource/explore/user/";
@@ -4245,6 +4417,10 @@ extern "C" const char *_armsx3_avatarList() {
 extern "C" const char *_armsx3_avatarCurrent() {
   static thread_local std::string result;
 
+  if (!avatar_folders_ready()) {
+    return "";
+  }
+
   const std::string user = Emu.GetUsr();
   result = np::avatar::get_selected_avatar(user);
 
@@ -4259,6 +4435,13 @@ extern "C" const char *_armsx3_avatarCurrent() {
 extern "C" bool _armsx3_avatarImage(std::string_view path, const u8 **data, usz *size) {
   static thread_local std::vector<u8> image;
 
+  if (!avatar_folders_ready()) {
+    image.clear();
+    *data = image.data();
+    *size = 0;
+    return false;
+  }
+
   image = np::avatar::load_file(std::string(path));
   *data = image.data();
   *size = image.size();
@@ -4268,6 +4451,10 @@ extern "C" bool _armsx3_avatarImage(std::string_view path, const u8 **data, usz 
 // Choose an avatar by path, or the default with an empty one. Read first, as the dialog does, so a
 // file that cannot be loaded never becomes the selection.
 extern "C" bool _armsx3_avatarSelect(std::string_view path) {
+  if (!avatar_folders_ready()) {
+    return false;
+  }
+
   const std::string s_path{path};
 
   if (!s_path.empty() && np::avatar::load_file(s_path).empty()) {
@@ -4284,7 +4471,7 @@ extern "C" bool _armsx3_avatarSelect(std::string_view path) {
 extern "C" bool _armsx3_avatarUseImage(const u8 *data, usz size) {
   static constexpr u8 png_signature[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
 
-  if (!data || size < sizeof(png_signature) || size > 16 * 1024 * 1024 ||
+  if (!avatar_folders_ready() || !data || size < sizeof(png_signature) || size > 16 * 1024 * 1024 ||
       std::memcmp(data, png_signature, sizeof(png_signature)) != 0) {
     return false;
   }
@@ -4544,6 +4731,23 @@ extern "C" void _armsx3_setSocInfo(std::string_view socInfo) {
   g_android_soc_info = std::string(socInfo);
 }
 
+// The app's private cache folder on internal storage (Context.getCacheDir()), for the SPU object
+// cache: thousands of small files, which on the data folder go through Android's shared storage
+// layer one operation at a time and, on an exFAT card with 128 KB clusters, take a cluster each
+// (Odin 3, 11-08: 2442 objects, 4.4 MB of data, 306 MB on the card, and the first boot's SPU stage
+// at 64 s against 16 s). A separate export like setSocInfo, for the same reason; must be called
+// before _armsx3_initialize. With older glue it is never called and the cache stays beside the
+// game's other caches.
+extern std::string g_android_private_cache_dir;
+
+extern "C" void _armsx3_setPrivateCacheDir(std::string_view dir) {
+  g_android_private_cache_dir = std::string(dir);
+
+  if (!g_android_private_cache_dir.empty() && g_android_private_cache_dir.back() != '/') {
+    g_android_private_cache_dir += '/';
+  }
+}
+
 // The "N of M" half of the compile banner. A game whose long compile during play is a known set of
 // modules gets a path fragment here; every module it loads with that fragment counts towards N,
 // compiled or straight from the cache, and M is how many such files it has. Castlevania: Harmony of
@@ -4627,6 +4831,10 @@ static void play_watch_on_prx_loaded(std::string_view vpath) {
   }
 }
 
+// Slot saves' history copies, defined with the save slots below.
+static void armsx3_drop_slot_history_copies(std::string_view only_title);
+static void armsx3_drop_old_slot_history_copies_once();
+
 extern "C" bool _armsx3_initialize(std::string_view rootDir,
                                   std::string_view user) {
   // The compile banner's "N of M" counts the modules a game loads (play_watch_on_prx_loaded).
@@ -4662,6 +4870,7 @@ extern "C" bool _armsx3_initialize(std::string_view rootDir,
 #ifdef ARMSX3_PGO_GENERATE
   // Now, not earlier: the path is built from g_android_cache_dir.
   pgo_set_output_path();
+  pgo_start_periodic_flush();
 #endif
 
     std::filesystem::create_directories(g_android_config_dir);
@@ -4795,6 +5004,64 @@ extern "C" bool _armsx3_initialize(std::string_view rootDir,
     }
   }
 
+  // Mesa's shader disk cache, for each of its variables that driver_env.txt above did not set.
+  //
+  // Mesa drivers (Turnip, and PanVK on Mali) can keep compiled shaders in a cache on disk, keyed
+  // by driver build and GPU, writing each entry shortly after it is compiled. Mesa leaves that off
+  // on Android, where the EGL layer gives GL apps a cache of its own: a Vulkan app has to turn it
+  // on and name a folder it can write. Without it, the one driver-level cache is
+  // vk_pipeline_cache.bin, which three ordinary things undo. It is written when the renderer is
+  // destroyed and before a pause, so when the app stops any other way (a crash, a force stop),
+  // what was compiled since is lost. It is deleted once it grows past 128 MiB. And a game that
+  // boots on another driver replaces it with that driver's cache. Each time, what it lost
+  // compiles again.
+  //
+  // The folder is the app's private cache folder, as for the SPU object cache: thousands of small
+  // files, and Android empties it by itself when the phone runs low on space, as does the app's
+  // Clear cache. Mesa makes its mesa_shader_cache folder inside, and past the cap it evicts
+  // entries itself.
+  //
+  // Saves come before the cache, as for the SPU object cache (SPU_OBJ_CACHE_MIN_FREE): a failed
+  // write is fatal (an ensure in fs::file::write), and Mesa keeps no free-space margin of its own.
+  // So the cap is explicit, and the defaults are given only while 1 GB plus the whole cap is free
+  // at app start, so that the cache filling up to its cap still leaves that 1 GB. Otherwise a
+  // notice says so, and Mesa keeps its Android default, off.
+  //
+  // No overwrite: a value from driver_env.txt wins over these, and the Turnip options' driver
+  // variables, which the app sets before each game, win over both. MESA_SHADER_CACHE_DISABLE=true
+  // in either leaves the cache off. Drivers that are not Mesa, like Qualcomm's own, do not read
+  // these variables. With older glue there is no private folder, and nothing is set. What a game
+  // gets is logged when its driver is bound, in _armsx3_setCustomDriver. Contributed by k1r4ct (issue #281).
+  if (!g_android_private_cache_dir.empty()) {
+    std::string mesa_cache_parent = g_android_private_cache_dir;
+
+    if (mesa_cache_parent.size() > 1 && mesa_cache_parent.back() == '/') {
+      mesa_cache_parent.pop_back();
+    }
+
+    constexpr u64 k_mesa_cache_min_free = 1ull << 30;
+    constexpr u64 k_mesa_cache_cap_mb = 512; // MESA_SHADER_CACHE_MAX_SIZE
+
+    std::error_code ec;
+    std::filesystem::create_directories(mesa_cache_parent, ec);
+
+    if (std::filesystem::is_directory(mesa_cache_parent, ec)) {
+      fs::device_stat free_stat{};
+
+      if (fs::statfs(mesa_cache_parent, free_stat) &&
+          free_stat.avail_free >= k_mesa_cache_min_free + (k_mesa_cache_cap_mb << 20)) {
+        setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
+        setenv("MESA_SHADER_CACHE_DIR", mesa_cache_parent.c_str(), 0);
+        setenv("MESA_SHADER_CACHE_MAX_SIZE", fmt::format("%uM", k_mesa_cache_cap_mb).c_str(), 0);
+      } else {
+        armsx3_android.notice("Mesa shader disk cache: defaults not set, %u MB free, under the "
+                              "%u MB kept for saves plus its %u MB cap",
+                              free_stat.avail_free >> 20, k_mesa_cache_min_free >> 20,
+                              k_mesa_cache_cap_mb);
+      }
+    }
+  }
+
   logs::stored_message ver{armsx3_android.always()};
   ver.text = fmt::format("ARMSX3 v%s", rpcs3::get_version().to_string());
 
@@ -4865,6 +5132,10 @@ extern "C" bool _armsx3_initialize(std::string_view rootDir,
   Emu.SetDefaultGraphicsAdapter("Default");
 
   Emu.Init();
+
+  // Slot saves' history copies (see armsx3_slot_history_note). No game can be loading yet.
+  armsx3_drop_slot_history_copies({});
+  armsx3_drop_old_slot_history_copies_once();
 
   g_cfg_input.player1.handler.set(pad_handler::virtual_pad);
   g_cfg_input.player1.device.from_string("Virtual");
@@ -5283,9 +5554,22 @@ extern "C" void _armsx3_kill() {
 }
 extern "C" void _armsx3_resume() { Emu.Resume(); }
 
+// A paused game draws its frame again only when asked (g_android_paused_redraw_until in
+// Emu/android_app_state.h). For a while rather than once, since a change can take a few draws:
+// ZeroFG handing the window over, a new window's swapchain being built. Harmless while the game
+// runs: the next pause sets its own.
+static void request_paused_redraw() {
+  g_android_paused_redraw_until = get_system_time() + 1'200'000;
+}
+
 // From the activity's onStart/onStop. See Emu/android_app_state.h for who reads it.
 extern "C" void _armsx3_setAppBackgrounded(bool backgrounded) {
   g_android_app_backgrounded = backgrounded;
+
+  // Back in sight over a paused game: its frame is drawn again for the window it is shown in.
+  if (!backgrounded) {
+    request_paused_redraw();
+  }
 }
 
 // For the app's "Compiling PPU modules" banner, polled twice a second while a game runs. 0 until
@@ -5377,6 +5661,8 @@ extern "C" void _armsx3_pause() {
   // Waiting is the whole fix: the screenshot then happens on an ordinary flip of a running
   // emulator, which is the same path a save from a running game has always used safely, and
   // the pause does not start until it has landed.
+  g_app_pause_in_flight = true;
+
   if (Emu.IsRunning()) {
     const u64 before = g_thumb_generation;
     g_user_asked_for_screenshot = true;
@@ -5391,7 +5677,9 @@ extern "C" void _armsx3_pause() {
     g_user_asked_for_screenshot = false;
   }
 
+  flush_pipeline_cache_before_pause(500);
   Emu.Pause();
+  g_app_pause_in_flight = false;
 }
 
 // A screenshot: the frame at its own size, written for the app to turn into a PNG. A running
@@ -5449,6 +5737,9 @@ extern "C" std::string _armsx3_getTitle() { return Emu.GetTitle(); }
 // ADPF: what the last frame actually cost, and which OS thread presents it. The app feeds
 // these to PerformanceHintManager. Zero means 'not measured yet' -- the caller must skip.
 extern "C" u64 _armsx3_getFramePeriodNs() { return rpcs3::utils::get_frame_period_ns(); }
+
+// The frames presented so far (see g_presented_frames), for an FPS that reads as the overlay's.
+extern "C" u64 _armsx3_getPresentedFrames() { return g_presented_frames.load(std::memory_order_relaxed); }
 extern "C" u64 _armsx3_getFrameWorkNs() { return rpcs3::utils::get_frame_work_ns(); }
 extern "C" s32 _armsx3_getRsxThreadTid() { return rpcs3::utils::get_rsx_thread_tid(); }
 
@@ -5580,6 +5871,164 @@ static std::string armsx3_slot_find(std::string_view title, unsigned int slot) {
   return {};
 }
 
+// The history copy a slot save leaves behind.
+//
+// A slot is a COPY of the state the core writes into its rolling history (below), and the core
+// then restarts from that history file, so it cannot go at once. Before this nothing removed it
+// afterwards: every slot save was stored twice, up to RPCS3's own history limit of four files /
+// 4 GB per title (a tester had 3.5 GB of such copies). Now the capture leaves a note next to the
+// slot naming the history file it copied, and that file is deleted the next time a slot is saved
+// for the title, or at the next start: by then nothing is still loading from it. No file is
+// compared and none but the named one is touched. Raised by k1r4ct (PR #223).
+static std::string armsx3_slot_history_note(std::string_view title,
+                                            unsigned int slot) {
+  return armsx3_slot_dir(title) + "slot" + std::to_string(slot) + ".history";
+}
+
+static void armsx3_drop_slot_history_copies(std::string_view only_title) {
+  const std::string root = fs::get_config_dir() + "/savestates/";
+
+  for (const auto& t : fs::dir(root)) {
+    if (!t.is_directory || t.name == "." || t.name == ".." ||
+        (!only_title.empty() && t.name != only_title)) {
+      continue;
+    }
+
+    const std::string sdir = root + t.name + "/armsx3_slots/";
+
+    for (const auto& e : fs::dir(sdir)) {
+      if (e.is_directory || !e.name.ends_with(".history")) {
+        continue;
+      }
+
+      std::string name;
+      if (fs::file note{sdir + e.name}) {
+        name = note.to_string();
+      }
+
+      // Only a bare file name of this title's own history: never anything else.
+      if (!name.empty() && name.find_first_of("/\\") == umax &&
+          name.starts_with(t.name + "_") && name.find(".SAVESTAT") != umax) {
+        const std::string path = root + t.name + "/" + name;
+
+        if (fs::is_file(path) && !fs::remove_file(path)) {
+          armsx3_android.warning("savestate history: cannot remove '%s' (%s)", path,
+                                fs::g_tls_error);
+          continue; // keep the note and try again next time
+        }
+
+        armsx3_android.notice("savestate history: removed '%s%s', a copy of a slot",
+                             t.name + "/", name);
+      }
+
+      fs::remove_file(sdir + e.name);
+    }
+  }
+}
+
+// Copies made before the notes above existed: removed once, in the background, if they are
+// byte for byte one of the title's slots. Only files older than this start are looked at, so a
+// save made meanwhile is never touched, and the pass stops (to finish next start) the moment a
+// game is booting or running.
+static bool armsx3_same_file(const std::string& a, const std::string& b, u64 size) {
+  fs::file fa(a), fb(b);
+
+  if (!fa || !fb || fa.size() != size || fb.size() != size) {
+    return false;
+  }
+
+  std::vector<u8> ba(1 << 20), bb(1 << 20);
+
+  for (u64 done = 0; done < size;) {
+    const u64 n = std::min<u64>(ba.size(), size - done);
+
+    if (fa.read(ba.data(), n) != n || fb.read(bb.data(), n) != n ||
+        std::memcmp(ba.data(), bb.data(), n) != 0) {
+      return false;
+    }
+
+    done += n;
+  }
+
+  return true;
+}
+
+static void armsx3_drop_old_slot_history_copies_once() {
+  const std::string root = fs::get_config_dir() + "/savestates/";
+  const std::string done_note = root + ".armsx3_slot_history_cleaned";
+
+  if (!fs::is_dir(root) || fs::is_file(done_note)) {
+    return;
+  }
+
+  const s64 started = std::time(nullptr);
+
+  std::thread([root, done_note, started] {
+    u64 freed = 0;
+    usz removed = 0;
+    bool finished = true;
+
+    for (const auto& t : fs::dir(root)) {
+      if (!t.is_directory || t.name == "." || t.name == "..") {
+        continue;
+      }
+
+      const std::string tdir = root + t.name + "/";
+      const std::string sdir = tdir + "armsx3_slots/";
+
+      if (!fs::is_dir(sdir)) {
+        continue; // never saved to a slot: RPCS3's history is all its own
+      }
+
+      std::vector<fs::dir_entry> slots;
+
+      for (const auto& e : fs::dir(sdir)) {
+        if (!e.is_directory && e.name.find(".SAVESTAT") != umax) {
+          slots.push_back(e);
+        }
+      }
+
+      for (const auto& h : fs::dir(tdir)) {
+        if (h.is_directory || !h.name.starts_with(t.name + "_") ||
+            h.name.find(".SAVESTAT") == umax || h.mtime >= started) {
+          continue;
+        }
+
+        const bool copy = std::any_of(slots.begin(), slots.end(), [&](const fs::dir_entry& s) {
+          return s.size == h.size && armsx3_same_file(tdir + h.name, sdir + s.name, h.size);
+        });
+
+        if (!copy) {
+          continue;
+        }
+
+        if (!Emu.IsStopped()) {
+          finished = false; // a game is starting: leave the rest for the next start
+          break;
+        }
+
+        if (fs::remove_file(tdir + h.name)) {
+          freed += h.size;
+          removed++;
+          armsx3_android.notice("savestate history: removed '%s%s', a copy of a slot", t.name + "/", h.name);
+        }
+      }
+
+      if (!finished) {
+        break;
+      }
+    }
+
+    if (removed) {
+      armsx3_android.success("savestate history: removed %u older copies of slots, %u MB", removed, freed >> 20);
+    }
+
+    if (finished) {
+      fs::file(done_note, fs::rewrite);
+    }
+  }).detach();
+}
+
 // Copy the state the core has just written into [slot]. Runs from
 // after_kill_callback, which is the first point the file is complete on disk.
 static void armsx3_slot_capture(unsigned int slot, const std::string& title,
@@ -5627,6 +6076,12 @@ static void armsx3_slot_capture(unsigned int slot, const std::string& title,
     return;
   }
 
+  // Name the history file this slot copied, so it can go once nothing loads from it any more.
+  // See armsx3_slot_history_note.
+  if (fs::file note{armsx3_slot_history_note(title, slot), fs::rewrite}) {
+    note.write(newest.substr(newest.find_last_of('/') + 1));
+  }
+
   // Best effort. A slot with no picture still loads, so a missing frame must not turn a
   // successful save into a failed one.
   if (!armsx3_write_thumbnail(dir + "slot" + std::to_string(slot) + ".thumb")) {
@@ -5664,6 +6119,10 @@ extern "C" bool _armsx3_saveStateToSlot(unsigned int slot) {
     armsx3_android.error("saveState: no title id, cannot address a slot");
     return false;
   }
+
+  // The history copies earlier slot saves left: the game running now was loaded from one of
+  // them long ago, so they can go before this save writes the next.
+  armsx3_drop_slot_history_copies(title);
 
   // Ask for a frame now, while there is still a renderer to draw one. It arrives at
   // take_screenshot and is written out by armsx3_slot_capture once the state is on disk.
@@ -6549,6 +7008,7 @@ extern "C" void _armsx3_surfaceSizeChanged(int width, int height) {
 
   if (g_native_window_size.exchange(packed) != packed) {
     armsx3_android.notice("surface size now %dx%d", width, height);
+    request_paused_redraw();
   }
 }
 
@@ -6598,6 +7058,15 @@ extern "C" bool _armsx3_surfaceEvent(JNIEnv *env, jobject surface, jint event) {
         return;
       }
 
+      flush_pipeline_cache_before_pause(500);
+
+      // Checked again after that wait. The surface may have come back meanwhile, and its resume
+      // found no pause of ours to undo. Or the app is pausing on its own (it does when sent to
+      // the background): that pause is not ours, and it is coming anyway.
+      if (g_native_window.load() != nullptr || g_app_pause_in_flight) {
+        return;
+      }
+
       // Remember whether this pause is ours. The app pauses for its own reasons too (the
       // in-game overlay), and resuming on the next surface would then undo a pause the user
       // asked for, behind an overlay still showing the game as paused.
@@ -6606,8 +7075,9 @@ extern "C" bool _armsx3_surfaceEvent(JNIEnv *env, jobject surface, jint event) {
     }).detach();
 
 #ifdef ARMSX3_PGO_GENERATE
-    // Backgrounding is the reliable flush point; see pgo_flush.
-    pgo_flush();
+    // Backgrounding is the reliable flush point; see pgo_flush. Never waits:
+    // this is the UI thread.
+    pgo_flush(false, false);
 #endif
   } else {
     // fromSurface hands back a reference that is already acquired, and that is the one
@@ -6637,6 +7107,9 @@ extern "C" bool _armsx3_surfaceEvent(JNIEnv *env, jobject surface, jint event) {
       armsx3_android.notice("native window replaced (%p -> %p), swapchain will be rebuilt",
                            prevWindow, newWindow);
     }
+
+    // A paused game's frame, drawn on the window it now has.
+    request_paused_redraw();
 
     if (event == 0 && g_paused_by_surface_loss && Emu.IsPaused()) {
       g_paused_by_surface_loss = false;
@@ -6683,17 +7156,62 @@ extern "C" void _armsx3_setPadSensor(int port, int x, int y, int z, int g) {
 // Device temperatures, pushed from the app layer -- see the note in overlay_perf_metrics.h for
 // why discovery lives there and not here. Values are degrees Celsius, or the 'none' sentinel.
 extern "C" void _armsx3_setThermals(float cpu, float gpu, float battery, bool show) {
+  // The readings come all the time; only showing or hiding them redraws a paused game.
+  const bool shown_before = rsx::overlays::thermals::g_show;
   rsx::overlays::thermals::g_cpu = cpu;
   rsx::overlays::thermals::g_gpu = gpu;
   rsx::overlays::thermals::g_battery = battery;
   rsx::overlays::thermals::g_show = show;
+
+  if (shown_before != show) {
+    request_paused_redraw();
+  }
 }
 
 // Where the letterboxed image sits in a portrait window, plus the cutout inset to clear once
 // it is at the top. See rsx::apply_render_position, which ignores landscape windows.
 extern "C" void _armsx3_setRenderPosition(bool portraitTop, int topInset) {
-  rsx::g_render_top_portrait = portraitTop ? 1 : 0;
-  rsx::g_render_top_inset = topInset > 0 ? static_cast<u32>(topInset) : 0;
+  const u32 top = portraitTop ? 1 : 0;
+  const u32 inset = topInset > 0 ? static_cast<u32>(topInset) : 0;
+
+  if (rsx::g_render_top_portrait != top || rsx::g_render_top_inset != inset) {
+    rsx::g_render_top_portrait = top;
+    rsx::g_render_top_inset = inset;
+    request_paused_redraw();
+  }
+}
+
+// Cardboard VR: the picture twice, side by side, for a phone in a VR headset (VKPresent.cpp,
+// present_frame). One packed value so the presenter reads it once a frame: bit 31 on, bits 0-7
+// the picture's size in percent of an eye's half of the screen (20-100), bits 8-15 the spacing
+// between the two pictures + 128 (-100..100, positive = further apart), bits 16-23 the vertical
+// position + 128 (-100..100, positive = higher). The app owns it and re-sends it on every change,
+// like the render position above. Defined here rather than in a shared header so adding it
+// recompiles nothing else in the core.
+atomic_t<u32> g_cardboard_vr{0};
+
+extern "C" void _armsx3_setCardboardVr(bool on, int size, int spacing, int vertical) {
+  const u32 s = static_cast<u32>(std::clamp(size, 20, 100));
+  const u32 sp = static_cast<u32>(std::clamp(spacing, -100, 100) + 128);
+  const u32 v = static_cast<u32>(std::clamp(vertical, -100, 100) + 128);
+  const u32 packed = (on ? 0x8000'0000u : 0u) | (v << 16) | (sp << 8) | s;
+
+  if (g_cardboard_vr.exchange(packed) != packed) {
+    request_paused_redraw();
+  }
+}
+
+// Vertical Stretch (ARMSX2's setting): the picture's height in percent of the fitted picture's,
+// 10-300, 100 = as fitted. Both presenters read it once a frame (Emu/RSX/vertical_stretch.h). The
+// app owns it and re-sends it on every change, like Cardboard VR above.
+atomic_t<u32> g_vertical_stretch{100};
+
+extern "C" void _armsx3_setVerticalStretch(int percent) {
+  const u32 value = static_cast<u32>(std::clamp(percent, 10, 300));
+
+  if (g_vertical_stretch.exchange(value) != value) {
+    request_paused_redraw();
+  }
 }
 
 // Set every port's controller class at once, and make it take effect now.
@@ -8389,12 +8907,22 @@ extern "C" bool _armsx3_settingsSet(std::string_view path,
     decoded.assign(valueString);
   }
 
-  // Clocks scale is read on every guest clock read, against an offset taken at boot with the
-  // boot-time scale (initialize_timebased_time). Changed under a running game the clock jumps:
-  // lowered, it drops below that offset and wraps to ~2^64 (convert_to_timebased_time then fails
-  // its ensure); raised, it leaps ahead by most of the device's uptime. RPCS3 keeps it to the
-  // boot for that reason. The app remembers the edit and applies it before the next boot.
-  if (root == &g_cfg.core.clocks_scale && !Emu.IsStopped(true) && decoded != root->to_string()) {
+  // A setting RPCS3 reads only at boot (an entry with its dynamic flag off) waits for the next
+  // boot while a game runs. Desktop RPCS3 greys these out in-game, but a leaf's from_string()
+  // ignores the flag it is handed, so every in-game menu here used to write them live and the
+  // game went on half on the old value: code compiled before the change keeps it, code compiled
+  // after gets the new one (issue #228, crashes after changing options mid-game). Clocks scale
+  // shows how bad it gets: it is read on every guest clock read, against an offset taken at boot
+  // with the boot-time scale (initialize_timebased_time), so changed under a running game the
+  // clock jumps: lowered, it drops below that offset and wraps to ~2^64
+  // (convert_to_timebased_time then fails its ensure); raised, it leaps ahead by most of the
+  // device's uptime.
+  //
+  // The app has remembered the edit, and its launch push applies it before the next boot (Apply &
+  // Restart), the same as the libraries list above. An unchanged value goes through: the app
+  // re-pushes every remembered value on each settings change. The live-applied nodes below
+  // (overlays, the audio backend) are all dynamic, so they are unaffected.
+  if (!root->get_is_dynamic() && !Emu.IsStopped(true) && decoded != root->to_string()) {
     armsx3_android.notice("settingsSet: %s changes at the next boot, not under a running game", path);
     return false;
   }
@@ -8408,6 +8936,9 @@ extern "C" bool _armsx3_settingsSet(std::string_view path,
     return false;
   }
 
+  // The app re-pushes every remembered value on each change, so only a real change redraws.
+  const bool changed = decoded != root->to_string();
+
   if (!root->from_string(decoded, !Emu.IsStopped())) {
     armsx3_android.error("settingsSet: node %s does not accept value '%s'", path,
                         decoded);
@@ -8415,6 +8946,12 @@ extern "C" bool _armsx3_settingsSet(std::string_view path,
   }
 
   save_global_cfg_edit({.path = std::string(path), .value = decoded});
+
+  // Changed over a paused game, in its in-game menu: the frame behind it is drawn with the change
+  // (the output scaling, a shader, ZeroFG).
+  if (changed) {
+    request_paused_redraw();
+  }
 
   // The overlays own live objects built from the config; they are not re-read
   // per frame. reset_*_overlay() is what applies a change to the running one
@@ -8507,6 +9044,20 @@ extern "C" void *_armsx3_setCustomDriver(void *driverHandle) {
   if (driverHandle != nullptr && !vk::android::using_custom_driver()) {
     armsx3_android.error("setCustomDriver: driver rejected (%s)",
                         vk::android::last_error());
+  } else if (driverHandle != nullptr) {
+    // What a Mesa driver will read for its shader disk cache (see _armsx3_initialize) when the
+    // renderer creates its instance. The app calls this before each game, after it has set that
+    // game's Turnip options (CustomDriver.applyDriverEnv), so these are the values the game gets.
+    // Read back for the log only, like the driver_env.txt lines; nothing depends on them here.
+    // Not logged on the system driver.
+    const char *const mesa_cache_off = getenv("MESA_SHADER_CACHE_DISABLE");
+    const char *const mesa_cache_dir = getenv("MESA_SHADER_CACHE_DIR");
+    const char *const mesa_cache_max = getenv("MESA_SHADER_CACHE_MAX_SIZE");
+    armsx3_android.notice("Mesa shader disk cache: MESA_SHADER_CACHE_DISABLE=%s, "
+                          "MESA_SHADER_CACHE_DIR=%s, MESA_SHADER_CACHE_MAX_SIZE=%s",
+                          mesa_cache_off ? mesa_cache_off : "(unset)",
+                          mesa_cache_dir ? mesa_cache_dir : "(unset)",
+                          mesa_cache_max ? mesa_cache_max : "(unset)");
   }
 
   return previous;

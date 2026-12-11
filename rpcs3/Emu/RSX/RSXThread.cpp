@@ -14,6 +14,7 @@
 #include "Program/GLSLCommon.h"
 #include "rsx_methods.h"
 #include "rsx_profiler.h"
+#include "RSXParkedJump.h"
 
 #include "gcm_printing.h"
 #include "RSXDisAsm.h"
@@ -58,11 +59,23 @@ atomic_t<bool> g_user_asked_for_screenshot = false;
 atomic_t<bool> g_user_asked_for_frame_capture = false;
 atomic_t<bool> g_disable_frame_limit = false;
 atomic_t<bool> g_gpu_device_lost = false;
+
+// Set before the emulator pauses (Android: pause menu, app sent to the background). The next
+// flip writes the renderer's driver pipeline cache to disk and bumps the generation.
+atomic_t<bool> g_flush_pipeline_cache_requested = false;
+atomic_t<u64> g_pipeline_cache_flush_generation = 0;
+
 rsx::frame_trace_data frame_debug;
 rsx::frame_capture_data frame_capture;
 
 extern CellGcmOffsetTable offsetTable;
 extern thread_local std::string(*g_tls_log_prefix)();
+
+namespace rsx::reports
+{
+	// ARMSX3: in RSXZCULL.cpp. Declared here, not in RSXZCULL.h, which reaches the SPU compiler units.
+	bool is_in_report_queue_pass();
+}
 
 namespace rsx
 {
@@ -133,14 +146,25 @@ namespace rsx
 				else
 				{
 					// Division operator
+#if defined(__APPLE__) || defined(__ANDROID__)
+					// The shader reads floor((index - base) / frequency), so rounding up here over-read
+					const u32 max = max_index / attrib.frequency;
+#endif
 					_min_index = std::min(_min_index, first / attrib.frequency);
+#if defined(__APPLE__) || defined(__ANDROID__)
+					_max_index = std::max<u32>(_max_index, max);
+					max_result_by_division = std::max<u32>(max_result_by_division, max);
+#else
 					_max_index = std::max<u32>(_max_index, utils::aligned_div(max_index, attrib.frequency));
+#endif
 
 					if (freq_count > 0 && freq_count != umax)
 					{
+#if !defined(__APPLE__) && !defined(__ANDROID__)
 						const u32 max = utils::aligned_div(max_index, attrib.frequency);
 						max_result_by_division = std::max<u32>(max_result_by_division, max);
 
+#endif
 						// Discard lower frequencies because it has been proven that there are indices higher than them
 						const usz discard_cnt = frequencies + freq_count - std::remove_if(frequencies, frequencies + freq_count, [&max_result_by_division](u32 freq)
 						{
@@ -177,7 +201,12 @@ namespace rsx
 				break;
 			}
 
+#if defined(__APPLE__) || defined(__ANDROID__)
+			// The modulo pass only raises the maximum; seeded from 0 it dropped what divided attributes need.
+			_max_index = max_result_by_division;
+#else
 			_max_index = 0;
+#endif
 
 			const auto re_evaluate = [&] <typename T> (const std::byte* ptr, T)
 			{
@@ -440,6 +469,8 @@ namespace rsx
 
 	void thread::save_context(utils::serial& ar, context& ctx)
 	{
+		[[maybe_unused]] const s32 version = GET_OR_USE_SERIALIZATION_VERSION(ar.is_writing(), rsx);
+
 		ar(*ctx.register_state);
 		for (auto& v : ctx.draw_processor.m_vertex_push_buffers)
 		{
@@ -450,6 +481,11 @@ namespace rsx
 		ar(ctx.display_buffers, ctx.display_buffers_count, ctx.current_display_buffer);
 		ar(ctx.in_begin_end, ctx.register_state->current_draw_clause);
 		ar(ctx.fw.label_addr, ctx.fw.main_mem_size, ctx.fw.rsx_event_port, ctx.fw.driver_info, ctx.fw.unsent_gcm_events);
+
+		if (ar.is_writing() || version >= 9)
+		{
+			ar(ctx.fw.is_fifo_rsx_local);
+		}
 
 		auto& channel = ctx.fifo;
 		ar(channel.dma_address, channel.get, channel.ret_addr, channel.saved_ret_addr, channel.restore_point);
@@ -1719,6 +1755,16 @@ namespace rsx
 
 	void thread::sync()
 	{
+		if (reports::is_in_report_queue_pass()) [[unlikely]]
+		{
+			// ARMSX3: called from a wait inside a ZCULL update()/sync() pass (see RSXZCULL.cpp). A ZCULL
+			// sync here would walk the report queue a second time and stop on a report the outer pass
+			// has retired but not yet removed: "Verification failed" in ZCULL_control::sync, The Last
+			// of Us a minute in, right after an SPU touched the reports page. Leave the pipe flush
+			// pending; do_local_task in the FIFO loop runs it once the outer pass returns.
+			return;
+		}
+
 		eng_interrupt_mask.clear(rsx::pipe_flush_interrupt);
 
 		mm_flush();
@@ -1872,7 +1918,8 @@ namespace rsx
 				"\nTry increasing \"Driver Wake-Up Delay\" setting or setting \"RSX FIFO Accuracy\" to \"%s\", both in Advanced settings. Called from %s", std::min<rsx_fifo_mode>(rsx_fifo_mode{static_cast<u32>(g_cfg.core.rsx_fifo_accuracy.get()) + 1}, rsx_fifo_mode::atomic_ordered), src_loc);
 		}
 
-		// Error. Should reset the queue
+		// Error. Should reset the queue. A JUMP noted at the restore point stood there before.
+		rsx::parked_jump::clear();
 		fifo_ctrl->set_get(restore_point);
 		fifo_ret_addr = saved_fifo_ret;
 		std::this_thread::sleep_for(2ms);
@@ -2275,7 +2322,10 @@ namespace rsx
 
 	void thread::on_frame_end(context* ctx, u32 buffer, bool forced)
 	{
-		prof::set_enabled(g_cfg.video.rsx_profiler.get());
+		// ARMSX3_RSX_PROFILER=1 in driver_env.txt turns it on without going through the settings,
+		// for a test run. Read once: driver_env.txt is parsed before the first frame.
+		static const bool s_prof_env = [] { const char* v = std::getenv("ARMSX3_RSX_PROFILER"); return v && *v == '1'; }();
+		prof::set_enabled(s_prof_env || g_cfg.video.rsx_profiler.get());
 		prof::tick_frame();
 
 		bool pause_emulator = false;

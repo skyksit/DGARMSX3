@@ -845,7 +845,165 @@ object Ps3PatchRepo {
             appVersion = "01.00",
             sinceRevision = 22,
         ),
-    )
+        // JOURNEY, all eight serials -- Whatcookie's "Disable SPU MLAA" from RPCS3's database, copied
+        // for Journey alone (the original switches MLAA off in every game running the program).
+        // With MLAA on the game froze entering the Graveyard. See canary_patches.yml.
+        Bundled(
+            hash = "SPU-9001b44fd7278b5a6fa5385939fe928a0e549394",
+            name = "Disable SPU MLAA (Journey)",
+            serial = "NPUA80275",
+            appVersion = "All",
+            sinceRevision = 24,
+        ),
+        Bundled(
+            hash = "SPU-9001b44fd7278b5a6fa5385939fe928a0e549394",
+            name = "Disable SPU MLAA (Journey)",
+            serial = "NPEA00288",
+            appVersion = "All",
+            sinceRevision = 24,
+        ),
+        Bundled(
+            hash = "SPU-9001b44fd7278b5a6fa5385939fe928a0e549394",
+            name = "Disable SPU MLAA (Journey)",
+            serial = "NPHA80188",
+            appVersion = "All",
+            sinceRevision = 24,
+        ),
+        Bundled(
+            hash = "SPU-9001b44fd7278b5a6fa5385939fe928a0e549394",
+            name = "Disable SPU MLAA (Journey)",
+            serial = "NPUA70218",
+            appVersion = "All",
+            sinceRevision = 24,
+        ),
+        Bundled(
+            hash = "SPU-9001b44fd7278b5a6fa5385939fe928a0e549394",
+            name = "Disable SPU MLAA (Journey)",
+            serial = "NPEA00438",
+            appVersion = "All",
+            sinceRevision = 24,
+        ),
+        Bundled(
+            hash = "SPU-9001b44fd7278b5a6fa5385939fe928a0e549394",
+            name = "Disable SPU MLAA (Journey)",
+            serial = "BCUS98377",
+            appVersion = "All",
+            sinceRevision = 24,
+        ),
+        Bundled(
+            hash = "SPU-9001b44fd7278b5a6fa5385939fe928a0e549394",
+            name = "Disable SPU MLAA (Journey)",
+            serial = "BCES01740",
+            appVersion = "All",
+            sinceRevision = 24,
+        ),
+        Bundled(
+            hash = "SPU-9001b44fd7278b5a6fa5385939fe928a0e549394",
+            name = "Disable SPU MLAA (Journey)",
+            serial = "NPUA70230",
+            appVersion = "All",
+            sinceRevision = 24,
+        ),
+        // NAUGHTY BEAR: PANIC IN PARADISE -- ours. Its graphics raw SPU, the game's frame rate limit in
+        // play, spent about a quarter of its time in two copies written one byte per pass; the patch
+        // copies 16 bytes a pass. See canary_patches.yml. Revision 27: test builds used 25 and 26.
+        Bundled(
+            hash = "SPU-7d3b6a847736ef3198deee3620f00c648e5e9588",
+            name = "ARMSX3 graphics SPU speed-up",
+            serial = "NPUB30828",
+            appVersion = "All",
+            sinceRevision = 27,
+        ),
+        Bundled(
+            hash = "SPU-7d3b6a847736ef3198deee3620f00c648e5e9588",
+            name = "ARMSX3 graphics SPU speed-up",
+            serial = "NPEB01054",
+            appVersion = "All",
+            sinceRevision = 27,
+        ),
+        // Call of Duty: Black Ops III freeze fixes, see canary_patches.yml.
+        Bundled(
+            hash = "PPU-5635a589abc84726e788318ac2a3012cacccad32",
+            name = "ARMSX3 profile load freeze fix",
+            serial = "BLES02166",
+            appVersion = "01.06",
+            sinceRevision = 33,
+        ),
+        Bundled(
+            hash = "PPU-5635a589abc84726e788318ac2a3012cacccad32",
+            name = "ARMSX3 profile load freeze fix",
+            serial = "BLUS31527",
+            appVersion = "01.06",
+            sinceRevision = 33,
+        ),
+        Bundled(
+            hash = "PPU-2d8f06a45cb7e9d137e14ba04ccb1954b02c6af2",
+            name = "ARMSX3 profile load freeze fix",
+            serial = "BLES02166",
+            appVersion = "01.07",
+            sinceRevision = 33,
+        ),
+        Bundled(
+            hash = "PPU-2d8f06a45cb7e9d137e14ba04ccb1954b02c6af2",
+            name = "ARMSX3 profile load freeze fix",
+            serial = "BLUS31527",
+            appVersion = "01.07",
+            sinceRevision = 33,
+        ),
+        Bundled(
+            hash = "PPU-cacda0eb155baaa913e1ecccbd3f98beec03e0d2",
+            name = "ARMSX3 profile load freeze fix",
+            serial = "BLES02166",
+            appVersion = "01.07",
+            sinceRevision = 33,
+        ),
+        Bundled(
+            hash = "PPU-cacda0eb155baaa913e1ecccbd3f98beec03e0d2",
+            name = "ARMSX3 profile load freeze fix",
+            serial = "BLUS31527",
+            appVersion = "01.07",
+            sinceRevision = 33,
+        ),
+    ) + tlouBundled()
+
+    /**
+     * THE LAST OF US -- RPCS3's own patches, the ones its wiki marks highly recommended: they
+     * improve performance, let resolution scaling work, and fix two game bugs (a crash on an
+     * infected's severed head, and a softlock at the University nail bomb).
+     *
+     * Two executables carry them and nothing in between, so a dump on any other update gets none:
+     * the disc's 01.00 has five (the nail bomb fix exists only for 01.11), the final update 01.11
+     * has all six. Too many serials to list one block each, so they are made here. Names, hashes
+     * and serials as in RPCS3's database downloaded 11-09 (patches pulled in through its
+     * tlou100_title / tlou111_title anchors):
+     *
+     *   PPU-9df60dc1aa5005a0c80e9066e4951dc0471553e6, 01.00: BCAS20270 BCES01584 BCES01585 BCJS37010
+     *     BCUS98174 NPEA00435 NPUA80960
+     *   PPU-120fb71f7352d62521c639b0e99f960018c10a56, 01.11: the same seven, NPHA80243, NPJA00096
+     *
+     * "Disable Mesh Trimming" was "Disable Mesh trimming" in older copies of the database; a copy
+     * that old leaves that one in the retry set until the database is downloaded again.
+     */
+    private fun tlouBundled(): List<Bundled> {
+        val patches = listOf(
+            "Bug Fix: Infected Severed Head Crash",
+            "Depth border fix",
+            "Disable in-built MLAA",
+            "Disable Mesh Trimming",
+            "Enable GPU Lighting",
+        )
+        val serials = listOf("BCAS20270", "BCES01584", "BCES01585", "BCJS37010", "BCUS98174", "NPEA00435", "NPUA80960")
+
+        val disc = serials.flatMap { serial ->
+            patches.map { Bundled("PPU-9df60dc1aa5005a0c80e9066e4951dc0471553e6", it, serial, "01.00", 29) }
+        }
+        val update = (serials + listOf("NPHA80243", "NPJA00096")).flatMap { serial ->
+            (patches + "Bug Fix: University Nailbomb Softlock Fix").map {
+                Bundled("PPU-120fb71f7352d62521c639b0e99f960018c10a56", it, serial, "01.11", 29)
+            }
+        }
+        return disc + update
+    }
 
     private const val BUNDLED_ASSET = "canary_patches.yml"
 
@@ -854,7 +1012,7 @@ object Ps3PatchRepo {
      * install re-imports and enables the new ones. Not a timestamp: it has to be
      * something a diff of this file makes obvious.
      */
-    private const val BUNDLED_REVISION = 23
+    private const val BUNDLED_REVISION = 33
 
     private const val PREFS_NAME = "ARMSX2"
     private const val KEY_BUNDLED_REVISION = "ps3_bundled_patch_revision"

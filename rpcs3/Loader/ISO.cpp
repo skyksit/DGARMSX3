@@ -873,15 +873,36 @@ inline T retrieve_endian_int(const u8* buf)
 }
 
 // Assumed that directory entry is at file head
+#ifdef __APPLE__
+static std::optional<iso_fs_metadata> iso_read_directory_entry(fs::file& entry, bool& read_error, bool names_in_ucs2 = false)
+#else
 static std::optional<iso_fs_metadata> iso_read_directory_entry(fs::file& entry, bool names_in_ucs2 = false)
+#endif
 {
 	const auto start_pos = entry.pos();
+#ifdef __APPLE__
+	read_error = true;
+	u8 entry_length = 0;
+
+	if (!entry.read(entry_length))
+	{
+		return std::nullopt;
+	}
+
+	if (entry_length == 0)
+	{
+		// Zero marks sector padding, not an unreadable directory record.
+		read_error = false;
+		return std::nullopt;
+	}
+#else
 	const u8 entry_length = entry.read<u8>();
 
 	if (entry_length == 0)
 	{
 		return std::nullopt;
 	}
+#endif
 
 	// Batch this set of file reads. This reduces overall time spent in iso_read_directory_entry by ~41%
 #pragma pack(push, 1)
@@ -908,7 +929,17 @@ static std::optional<iso_fs_metadata> iso_read_directory_entry(fs::file& entry, 
 #pragma pack(pop)
 	static_assert(sizeof(iso_entry_header) == 32);
 
+#ifdef __APPLE__
+	iso_entry_header header{};
+
+	if (entry_length < 1 + sizeof(header) || !entry.read(header)
+		|| header.file_name_length > entry_length - 1 - sizeof(header))
+	{
+		return std::nullopt;
+	}
+#else
 	const iso_entry_header header = entry.read<iso_entry_header>();
+#endif
 
 	const u32 start_sector = retrieve_endian_int<u32>(header.start_sector);
 	const u32 file_size = retrieve_endian_int<u32>(header.file_size);
@@ -933,7 +964,14 @@ static std::optional<iso_fs_metadata> iso_read_directory_entry(fs::file& entry, 
 
 	std::string file_name;
 
+#ifdef __APPLE__
+	if (!entry.read(file_name, header.file_name_length))
+	{
+		return std::nullopt;
+	}
+#else
 	entry.read(file_name, header.file_name_length);
+#endif
 
 	if (header.file_name_length == 1 && file_name[0] == 0)
 	{
@@ -964,7 +1002,8 @@ static std::optional<iso_fs_metadata> iso_read_directory_entry(fs::file& entry, 
 		file_name.erase(file_name.end() - 2, file_name.end());
 	}
 
-	if (header.file_name_length > 1 && file_name.ends_with("."))
+	// Strip the trailing dot of ISO9660 names without extension ("NAME."), but keep the parent directory record ("..")
+	if (header.file_name_length > 1 && file_name != ".." && file_name.ends_with("."))
 	{
 		file_name.pop_back();
 	}
@@ -972,6 +1011,9 @@ static std::optional<iso_fs_metadata> iso_read_directory_entry(fs::file& entry, 
 	// Skip the rest of the entry
 	entry.seek(entry_length + start_pos);
 
+#ifdef __APPLE__
+	read_error = false;
+#endif
 	return iso_fs_metadata
 	{
 		.name = std::move(file_name),
@@ -989,24 +1031,63 @@ static std::optional<iso_fs_metadata> iso_read_directory_entry(fs::file& entry, 
 	};
 }
 
+#ifdef __APPLE__
+static bool iso_form_hierarchy(fs::file& file, iso_fs_node& node, bool use_ucs2_decoding, std::vector<u64>& ancestors)
+{
+	if (!node.metadata.is_directory)
+	{
+		return true;
+	}
+#else
 static void iso_form_hierarchy(fs::file& file, iso_fs_node& node, bool use_ucs2_decoding = false, const std::string& parent_path = "")
 {
 	if (!node.metadata.is_directory)
 	{
 		return;
 	}
+#endif
 
 	std::vector<usz> multi_extent_node_indices;
 
 	// Assuming the directory spans a single extent
 	const auto& directory_extent = node.metadata.extents[0];
+#ifdef __APPLE__
+	const u64 start_pos = directory_extent.start * ISO_SECTOR_SIZE;
+	const u64 image_size = file.size();
+
+	if (start_pos > image_size || directory_extent.size > image_size - start_pos)
+	{
+		return false;
+	}
+
+	// A damaged record can point back at a directory above it, which would recurse until the stack is gone.
+	if (directory_extent.size && std::find(ancestors.begin(), ancestors.end(), directory_extent.start) != ancestors.end())
+	{
+		return false;
+	}
+
+	const u64 end_pos = start_pos + directory_extent.size;
+
+	file.seek(start_pos);
+#else
 	const u64 end_pos = (directory_extent.start * ISO_SECTOR_SIZE) + directory_extent.size;
 
 	file.seek(directory_extent.start * ISO_SECTOR_SIZE);
+#endif
 
 	while (file.pos() < end_pos)
 	{
+#ifdef __APPLE__
+		bool read_error = false;
+		auto entry = iso_read_directory_entry(file, read_error, use_ucs2_decoding);
+
+		if (read_error || file.pos() > end_pos)
+		{
+			return false;
+		}
+#else
 		auto entry = iso_read_directory_entry(file, use_ucs2_decoding);
+#endif
 
 		if (!entry)
 		{
@@ -1049,6 +1130,23 @@ static void iso_form_hierarchy(fs::file& file, iso_fs_node& node, bool use_ucs2_
 		}));
 	}
 
+#ifdef __APPLE__
+	ancestors.push_back(directory_extent.start);
+
+	for (auto& child_node : node.children)
+	{
+		if (child_node->metadata.name != "." && child_node->metadata.name != "..")
+		{
+			if (!iso_form_hierarchy(file, *child_node, use_ucs2_decoding, ancestors))
+			{
+				return false;
+			}
+		}
+	}
+
+	ancestors.pop_back();
+	return true;
+#else
 	for (auto& child_node : node.children)
 	{
 		if (child_node->metadata.name != "." && child_node->metadata.name != "..")
@@ -1056,6 +1154,7 @@ static void iso_form_hierarchy(fs::file& file, iso_fs_node& node, bool use_ucs2_
 			iso_form_hierarchy(file, *child_node, use_ucs2_decoding, parent_path + "/" + node.metadata.name);
 		}
 	}
+#endif
 }
 
 u64 iso_fs_metadata::size() const
@@ -1070,6 +1169,82 @@ u64 iso_fs_metadata::size() const
 	return total_size;
 }
 
+#ifdef __APPLE__
+namespace
+{
+	// Several guest files read the one handle from different threads, so this only does positional reads and never moves the handle's own position.
+	class iso_image_view final : public fs::file_base
+	{
+		const std::shared_ptr<fs::file> m_image;
+		u64 m_pos = 0;
+
+	public:
+		explicit iso_image_view(std::shared_ptr<fs::file> image)
+			: m_image(std::move(image))
+		{
+		}
+
+		fs::stat_t get_stat() override
+		{
+			return fs::stat_t
+			{
+				.is_directory = false,
+				.is_symlink = false,
+				.is_writable = false,
+				.size = m_image->size(),
+			};
+		}
+
+		bool trunc(u64 /*length*/) override
+		{
+			fs::g_tls_error = fs::error::readonly;
+			return false;
+		}
+
+		u64 read(void* buffer, u64 size) override
+		{
+			const u64 result = m_image->read_at(m_pos, buffer, size);
+
+			m_pos += result;
+			return result;
+		}
+
+		u64 read_at(u64 offset, void* buffer, u64 size) override
+		{
+			return m_image->read_at(offset, buffer, size);
+		}
+
+		u64 write(const void* /*buffer*/, u64 /*size*/) override
+		{
+			fs::g_tls_error = fs::error::readonly;
+			return 0;
+		}
+
+		u64 seek(s64 offset, fs::seek_mode whence) override
+		{
+			const s64 new_pos =
+				whence == fs::seek_set ? offset :
+				whence == fs::seek_cur ? offset + static_cast<s64>(m_pos) :
+				whence == fs::seek_end ? offset + static_cast<s64>(m_image->size()) : -1;
+
+			if (new_pos < 0)
+			{
+				fs::g_tls_error = fs::error::inval;
+				return umax;
+			}
+
+			m_pos = static_cast<u64>(new_pos);
+			return m_pos;
+		}
+
+		u64 size() override
+		{
+			return m_image->size();
+		}
+	};
+}
+
+#endif
 iso_archive::iso_archive(const std::string& path)
 {
 	m_path = path;
@@ -1105,17 +1280,46 @@ iso_archive::iso_archive(const std::string& path)
 			return;
 		}
 	}
+#ifdef __APPLE__
+
+	// Every member reads through this handle, so a renamed or deleted image keeps reading for the whole session.
+	if (!raw_device && !m_chd)
+	{
+		m_image = std::make_shared<fs::file>(m_path);
+
+		if (!*m_image)
+		{
+			iso_log.error("iso_archive: Failed to keep the disc image open: '%s' (%s)", path, fs::g_tls_error);
+			m_image.reset();
+			return;
+		}
+	}
+#endif
 
 	fs::file iso_file = m_chd ? chd::make_file(m_chd) : fs::file(std::make_unique<::iso_file>(m_path));
 
 	u8 descriptor_type = -2;
 	bool use_ucs2_decoding = false;
 
+#ifdef __APPLE__
+	// The system area holds no volume descriptors, and its bytes need not parse as one.
+	iso_file.seek(ISO_DESCRIPTORS_OFFSET);
+
+#endif
 	do
 	{
 		const auto descriptor_start = iso_file.pos();
 
+#ifdef __APPLE__
+		if (!iso_file.read(descriptor_type))
+		{
+			iso_log.error("iso_archive: Failed to read volume descriptor: '%s'", path);
+			m_root = {};
+			return;
+		}
+#else
 		descriptor_type = iso_file.read<u8>();
+#endif
 
 		// 1 = primary vol descriptor, 2 = joliet SVD
 		if (descriptor_type == 1 || descriptor_type == 2)
@@ -1125,7 +1329,19 @@ iso_archive::iso_archive(const std::string& path)
 			// Skip the rest of descriptor's data
 			iso_file.seek(155, fs::seek_cur);
 
+#ifdef __APPLE__
+			bool read_error = false;
+			const auto node = iso_read_directory_entry(iso_file, read_error, use_ucs2_decoding);
+
+			if (read_error)
+			{
+				iso_log.error("iso_archive: Failed to read root directory record: '%s'", path);
+				m_root = {};
+				return;
+			}
+#else
 			const auto node = iso_read_directory_entry(iso_file, use_ucs2_decoding);
+#endif
 
 			if (node)
 			{
@@ -1140,7 +1356,18 @@ iso_archive::iso_archive(const std::string& path)
 	}
 	while (descriptor_type != 255);
 
+#ifdef __APPLE__
+	std::vector<u64> ancestors;
+
+	if (!iso_form_hierarchy(iso_file, m_root, use_ucs2_decoding, ancestors))
+	{
+		iso_log.error("iso_archive: Corrupt ISO directory tree: '%s'", path);
+		m_root = {};
+		return;
+	}
+#else
 	iso_form_hierarchy(iso_file, m_root, use_ucs2_decoding);
+#endif
 
 	// Only when the archive object is fully set, we can finally initialize the decryption object needing the archive object
 	m_dec = std::make_shared<iso_file_decryption>();
@@ -1152,10 +1379,11 @@ iso_archive::iso_archive(const std::string& path)
 	}
 
 	// A CHD is usually made from a decrypted ISO, and a key file kept from the encrypted original,
-	// next to it or in the keys folder, would then "decrypt" plain data into garbage.
+	// next to it or in the keys folder, would then "decrypt" plain data into garbage. The same goes
+	// for an ISO decrypted in place that kept its key file beside it.
 	const auto enc_type = m_dec->get_enc_type();
 
-	if (m_chd && (enc_type == iso_encryption_type::REDUMP || enc_type == iso_encryption_type::ENC_3K3Y) && reads_decrypted())
+	if (!raw_device && (enc_type == iso_encryption_type::REDUMP || enc_type == iso_encryption_type::ENC_3K3Y) && reads_decrypted())
 	{
 		iso_log.warning("iso_archive: '%s' is already decrypted, so its disc key is not used", path);
 		m_dec = std::make_shared<iso_file_decryption>();
@@ -1176,7 +1404,8 @@ bool iso_archive::reads_decrypted()
 	{
 		if (const iso_fs_node* node = retrieve(std::string(file_path)))
 		{
-			iso_file file(chd::make_file(m_chd), *node);
+			// The bytes as stored, not through the key
+			iso_file file = m_chd ? iso_file(chd::make_file(m_chd), *node) : iso_file(m_path, fs::read, *node);
 			std::array<char, 8> head{};
 
 			return file.read(head.data(), magic.size()) == magic.size() && std::memcmp(head.data(), magic.data(), magic.size()) == 0;
@@ -1186,12 +1415,64 @@ bool iso_archive::reads_decrypted()
 	return false;
 }
 
+iso_content_state iso_archive::content_state()
+{
+	if (!m_dec)
+	{
+		return iso_content_state::unknown;
+	}
+
+	// The files retrieve_key() tests keys on, read through whatever decryption the disc was set up
+	// with, and what they start with in the clear. A disc's LIC.DAT always starts the same; its
+	// EBOOT.BIN is a SELF, or an ELF once someone has decrypted it. Only the first one on the disc
+	// decides, as in reads_decrypted().
+	static const std::pair<std::string_view, std::vector<std::string_view>> s_plain_starts[]
+	{
+		{"PS3_GAME/LICDIR/LIC.DAT", {"PS3LICDA"}},
+		{"PS3_GAME/USRDIR/EBOOT.BIN", {std::string_view("SCE\0", 4), "\x7F" "ELF"}},
+	};
+
+	for (const auto& [file_path, magics] : s_plain_starts)
+	{
+		const iso_fs_node* node = retrieve(std::string(file_path));
+
+		if (!node || node->metadata.is_directory)
+		{
+			continue;
+		}
+
+		fs::file file(get_iso_file(m_path, fs::read, *node));
+		std::array<char, 8> head{};
+		const u64 read = file ? file.read(head.data(), head.size()) : 0;
+
+		for (const std::string_view magic : magics)
+		{
+			if (read >= magic.size() && std::memcmp(head.data(), magic.data(), magic.size()) == 0)
+			{
+				return iso_content_state::readable;
+			}
+		}
+
+		return iso_content_state::unreadable;
+	}
+
+	return iso_content_state::unknown;
+}
+
 iso_fs_node* iso_archive::retrieve(const std::string& passed_path)
 {
+#ifdef __APPLE__
+	// An archive that failed to parse has no decryption state, so nothing in it can be opened.
+	if (passed_path.empty() || !is_valid())
+	{
+		return nullptr;
+	}
+#else
 	if (passed_path.empty())
 	{
 		return nullptr;
 	}
+#endif
 
 	const std::string path = std::filesystem::path(passed_path).string();
 	const std::string_view path_sv = path;
@@ -1286,6 +1567,44 @@ bool iso_archive::is_file(const std::string& path)
 	return !file_node->metadata.is_directory;
 }
 
+#ifdef __APPLE__
+std::unique_ptr<fs::file_base> iso_archive::get_iso_file(const std::string& path, bs_t<fs::open_mode> mode, const iso_fs_node& node)
+{
+	if (m_chd || m_image)
+	{
+		// Every file on a CHD or a plain image reads through the image the archive opened, which is read-only.
+		if (mode & (fs::write + fs::append + fs::create + fs::trunc))
+		{
+			fs::g_tls_error = fs::error::readonly;
+			return nullptr;
+		}
+
+		fs::file image = m_chd ? chd::make_file(m_chd) : fs::file(std::make_unique<iso_image_view>(m_image));
+
+		if (m_dec->get_enc_type() == iso_encryption_type::NONE)
+		{
+			return std::make_unique<iso_file>(std::move(image), node);
+		}
+
+		return std::make_unique<iso_file_encrypted>(std::move(image), node, m_dec);
+	}
+
+	// Only a raw optical device still opens by path, because its reads need the aligned path that m_raw_device selects in iso_file.
+	if (!fs::is_optical_raw_device(m_path))
+	{
+		iso_log.error("iso_archive: No open disc image to read '%s' from: '%s'", node.metadata.name, m_path);
+		fs::g_tls_error = fs::error::noent;
+		return nullptr;
+	}
+
+	if (m_dec->get_enc_type() == iso_encryption_type::NONE)
+	{
+		return std::make_unique<iso_file>(path, mode, node);
+	}
+
+	return std::make_unique<iso_file_encrypted>(path, mode, node, m_dec);
+}
+#else
 std::unique_ptr<fs::file_base> iso_archive::get_iso_file(const std::string& path, bs_t<fs::open_mode> mode, const iso_fs_node& node)
 {
 	if (m_chd)
@@ -1312,10 +1631,23 @@ std::unique_ptr<fs::file_base> iso_archive::get_iso_file(const std::string& path
 
 	return std::make_unique<iso_file_encrypted>(path, mode, node, m_dec);
 }
+#endif
 
 std::unique_ptr<fs::file_base> iso_archive::open(const std::string& path)
 {
+#ifdef __APPLE__
+	const auto node = retrieve(path);
+
+	if (!node)
+	{
+		fs::g_tls_error = fs::error::noent;
+		return nullptr;
+	}
+
+	return get_iso_file(m_path, fs::read, *node);
+#else
 	return get_iso_file(m_path, fs::read, *ensure(retrieve(path)));
+#endif
 }
 
 psf::registry iso_archive::open_psf(const std::string& path)
@@ -1420,7 +1752,11 @@ u64 iso_file::local_extent_remaining(u64 pos) const
 {
 	const auto [local_pos, extent] = get_extent_pos(pos);
 
+#ifdef __APPLE__
+	return local_pos < extent.size ? extent.size - local_pos : 0;
+#else
 	return extent.size - local_pos;
+#endif
 }
 
 u64 iso_file::local_extent_size(u64 pos) const

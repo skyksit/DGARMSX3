@@ -34,6 +34,29 @@
 #include "util/v128.hpp"
 #include "util/simd.hpp"
 #include "util/sysinfo.hpp"
+#ifdef __APPLE__
+#include "spu_codegen_identity.h"
+#ifdef LLVM_AVAILABLE
+#include "llvm/Config/llvm-config.h"
+#endif
+#include <TargetConditionals.h>
+#include "ios_jit_dual_map.h"
+#include "ios_jit_pool_full.h"
+#endif
+#ifdef __ANDROID__
+#include "rpcs3_version.h"
+#include <elf.h>
+#include <link.h>
+// The SPU object cache key's code identity, which android/spu_codegen_identity.py writes into the
+// build directory before anything here compiles. While that script hashes this file a placeholder
+// stands in, so the file does not depend on its own result and is otherwise hashed exactly as it
+// compiles. Without the header the key falls back to the build itself.
+#if defined(ARMSX3_SPU_IDENTITY_HASHING)
+#define ARMSX3_ANDROID_SPU_CODEGEN_IDENTITY "hashing"
+#elif __has_include(<spu_codegen_identity_android.h>)
+#include <spu_codegen_identity_android.h>
+#endif
+#endif
 
 const extern spu_decoder<spu_itype> g_spu_itype;
 const extern spu_decoder<spu_iname> g_spu_iname;
@@ -99,12 +122,16 @@ public:
 		context = {};
 		context.use_tbl2 = use_tbl2;
 		context.use_fma = use_fma;
+#if !defined(__APPLE__) || defined(LLVM_AVAILABLE)
 		spu_llvm_set_compile_context(&context);
+#endif
 	}
 
 	~spu_llvm_compile_scope() noexcept
 	{
+#if !defined(__APPLE__) || defined(LLVM_AVAILABLE)
 		spu_llvm_set_compile_context(nullptr);
+#endif
 	}
 };
 
@@ -140,6 +167,45 @@ static void spu_reset_failed_blocks()
 	s_spu_failed_blocks.clear();
 }
 
+// Background SPU compiles: new code is interpreted while an LLVM worker compiles it, instead of the
+// SPU thread stopping until its own compile finishes. x86 has the spu_fast first tier for this and
+// ARM64 has none. Written for Apple; on Android too since 11-10, where every first-time compile
+// stopped the game for 100 to 300 ms and a new area strung several seconds of them together. Off
+// while Pause Game During SPU Compilation is on (spu_async_compile_enabled), so a title that needs
+// its compiles hidden from its timers keeps that.
+#if defined(__APPLE__) || defined(__ANDROID__)
+#define SPU_ASYNC_COMPILE 1
+#endif
+
+#ifdef SPU_ASYNC_COMPILE
+// Ranges still compiling in the background, and every program ever queued so each is queued once
+static shared_mutex s_spu_async_mutex;
+static std::vector<std::pair<u32, u32>> s_spu_async_pending;
+static std::unordered_set<u64> s_spu_async_queued;
+static atomic_t<bool> s_spu_async_logged{false};
+
+static void spu_reset_async_compiles()
+{
+	std::lock_guard lock(s_spu_async_mutex);
+	s_spu_async_pending.clear();
+	s_spu_async_queued.clear();
+	s_spu_async_logged = false;
+}
+
+// True while old_interpreter runs a range that spu_async_dispatch sent it, as opposed to a block
+// that failed to compile: only the first can become compiled code while it runs. Each path into
+// the interpreter sets it, so an escape that skips the reset cannot carry it into the other path.
+static thread_local bool t_spu_async_interp = false;
+static thread_local u32 t_spu_async_backedges = 0;
+
+// Whether a range sent to the interpreter is still compiling
+static bool spu_async_range_pending(u32 begin, u32 end)
+{
+	reader_lock lock(s_spu_async_mutex);
+	return std::find(s_spu_async_pending.begin(), s_spu_async_pending.end(), std::pair<u32, u32>{begin, end}) != s_spu_async_pending.end();
+}
+
+#endif
 // The fallback is spu_recompiler_base::old_interpreter, which reads the opcode table, the thread
 // and the local store and nothing else -- see spu_thread::cpu_task. It is always linked, so on the
 // backends that can reach a failed block there is always something to fall back to.
@@ -244,7 +310,11 @@ static bool spu_block_compile_failed(u32 addr)
 	return s_spu_failed_blocks.contains(addr);
 }
 
+#ifdef __APPLE__
+static void spu_mark_block_compile_failed(u32 entry_point, u32 lower_bound = 0, u32 size_bytes = 0, bool quiet = false)
+#else
 static void spu_mark_block_compile_failed(u32 entry_point, u32 lower_bound = 0, u32 size_bytes = 0)
+#endif
 {
 	std::lock_guard lock(s_spu_failed_blocks_mutex);
 
@@ -252,7 +322,11 @@ static void spu_mark_block_compile_failed(u32 entry_point, u32 lower_bound = 0, 
 	const u32 begin = size_bytes ? lower_bound : entry_point;
 	const u32 end = size_bytes ? lower_bound + size_bytes : entry_point + 4;
 
+#ifdef __APPLE__
+	if (s_spu_failed_blocks.mark(begin, end) && !quiet)
+#else
 	if (s_spu_failed_blocks.mark(begin, end))
+#endif
 	{
 		spu_log.error("SPU block 0x%05x cannot be compiled on this backend, its thread switches to the interpreter", entry_point);
 	}
@@ -336,6 +410,11 @@ static void spu_run_interp_fallback(spu_thread& spu, u32 lower_bound = 0, u32 si
 	// and it runs on both the normal and the escaping path.
 	spu.allow_interrupts_in_cpu_work = true;
 
+#ifdef SPU_ASYNC_COMPILE
+	// A block that failed to compile stays interpreted until execution leaves it
+	t_spu_async_interp = false;
+#endif
+
 	spu_recompiler_base::old_interpreter(spu, spu._ptr<u8>(0), nullptr);
 
 	spu_runtime::g_escape(&spu);
@@ -360,6 +439,17 @@ static spu_function_t compile_spu_llvm_with_retry(std::unique_ptr<spu_recompiler
 		return nullptr;
 	}
 
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+	// With pool 2 nearly full, the block is interpreted rather than spending the last of the pool.
+	// The mark is quiet because the pool helper counts and logs each refusal. It comes after the
+	// already-failed check, so a marked block costs one shared-lock read.
+	if (utils::jit_pool2_refuse_spu_block())
+	{
+		spu_mark_block_compile_failed(program.entry_point, program.lower_bound, ::size32(program.data) * 4, true);
+		return nullptr;
+	}
+
+#endif
 	spu_llvm_compile_context context;
 
 	{
@@ -1167,6 +1257,36 @@ void spu_cache::add(const spu_program& func)
 	m_file.write_gather(gather, 3);
 }
 
+#if defined(__ANDROID__) || defined(__APPLE__)
+// "<cache>/cache/<title>/" for an executable's cache folder "<cache>/cache/<title>/ppu-<hash>-EBOOT.BIN/",
+// or empty for any other shape. A game update installs a new executable, which gets a folder of its
+// own beside the old version's.
+static std::string spu_title_cache_dir(std::string_view exec_cache)
+{
+	if (exec_cache.ends_with('/'))
+	{
+		exec_cache.remove_suffix(1);
+	}
+
+	const usz slash = exec_cache.find_last_of('/');
+
+	if (slash == umax || !exec_cache.substr(slash + 1).starts_with("ppu-"))
+	{
+		return {};
+	}
+
+#ifdef __APPLE__
+	// Standalone executables, PS1 classics and VSH keep their folders in the cache root, which is no game's
+	if (const std::string& title = Emu.GetTitleID(); title.empty() || !exec_cache.substr(0, slash).ends_with("/" + title))
+	{
+		return {};
+	}
+
+#endif
+	return std::string(exec_cache.substr(0, slash + 1));
+}
+#endif
+
 void spu_cache::initialize(bool build_existing_cache)
 {
 	jit_write_guard jit_guard;
@@ -1189,7 +1309,18 @@ void spu_cache::initialize(bool build_existing_cache)
 	}
 
 	// SPU cache file (version + block size type)
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(ARCH_ARM64))
+	// ARMSX3: a list of its own with SPU Inline Interrupt Idioms on. With it the functions that run are
+	// not the ones a stock list holds (the code after a bid or bie no longer starts a function), and a
+	// list is rebuilt at every boot on a fake local store that holds one function at a time, so a shared
+	// list would keep feeding each side the other's functions. For bie it is what makes the setting act
+	// at all: a listed function that ends at its bie is rebuilt just as short, and where one function is
+	// the beginning of another the dispatcher runs the shorter one. A new list starts empty, like the
+	// first one after a change of SPU Block Size.
+	const std::string filename = "spu-" + fmt::to_lower(g_cfg.core.spu_block_size.to_string()) + (g_cfg.core.spu_inline_interrupt_idioms ? "-inline" : "") + "-v1-tane.dat";
+#else
 	const std::string filename = "spu-" + fmt::to_lower(g_cfg.core.spu_block_size.to_string()) + "-v1-tane.dat";
+#endif
 	const std::string loc = ppu_cache + filename;
 	const std::string loc_debug = fs::get_cache_dir() + "DEBUG/" + filename;
 
@@ -1200,6 +1331,50 @@ void spu_cache::initialize(bool build_existing_cache)
 		spu_log.success("SPU Cache override applied!");
 		is_debug = true;
 	}
+
+#if defined(__ANDROID__) || defined(__APPLE__)
+	// A game update installs a new executable, which gets its own cache folder and so an empty SPU
+	// list, though most of its SPU programs are the ones the old version ran. Start the list from the
+	// largest one another executable of the same game left, so those programs are built at boot
+	// (mostly just loaded, as the objects are kept per game) instead of compiled one at a time in
+	// play. Drakengard 3 (11-10): 01.01 started from nothing after a whole session on 01.00.
+	if (fs::stat_t st{}; !is_debug && (!fs::get_stat(loc, st) || st.size == 0))
+	{
+		if (const std::string title_dir = spu_title_cache_dir(ppu_cache); !title_dir.empty())
+		{
+			std::string best;
+			u64 best_size = 0;
+
+			for (auto&& entry : fs::dir(title_dir))
+			{
+				if (!entry.is_directory || !entry.name.starts_with("ppu-") || title_dir + entry.name + "/" == ppu_cache)
+				{
+					continue;
+				}
+
+				if (fs::stat_t other{}; fs::get_stat(title_dir + entry.name + "/" + filename, other) && other.size > best_size)
+				{
+					best = title_dir + entry.name + "/" + filename;
+					best_size = other.size;
+				}
+			}
+
+			if (!best.empty())
+			{
+				const fs::file src(best);
+				const std::vector<u8> data = src ? src.to_vector<u8>() : std::vector<u8>{};
+
+				if (!data.empty())
+				{
+					if (fs::file dst(loc, fs::rewrite); dst && dst.write(data.data(), data.size()) == data.size())
+					{
+						spu_log.notice("SPU cache: this executable's list starts from another executable of the same game (%s, %u bytes).", best, data.size());
+					}
+				}
+			}
+		}
+	}
+#endif
 
 	spu_cache cache(is_debug ? loc_debug : loc);
 
@@ -1221,6 +1396,9 @@ void spu_cache::initialize(bool build_existing_cache)
 
 	atomic_t<usz> fnext{};
 	atomic_t<u8> fail_flag{0};
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+	atomic_t<bool> pool_capped{false};
+#endif
 
 	auto data_list = g_fxo->get<spu_cache>().precompile_funcs.pop_all();
 	g_fxo->get<spu_cache>().collect_funcs_to_precompile = false;
@@ -1362,6 +1540,15 @@ void spu_cache::initialize(bool build_existing_cache)
 
 		auto compile_program = [&](spu_program&& program) -> spu_function_t
 		{
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+			// The cache can hold more than pool 2, and blocks the game builds while running need the other half.
+			if (utils::jit_pool2_precompile_full())
+			{
+				pool_capped = true;
+				return nullptr;
+			}
+
+#endif
 #ifdef ARCH_ARM64
 			return compile_spu_llvm_with_retry(compiler, program);
 #else
@@ -1426,7 +1613,11 @@ void spu_cache::initialize(bool build_existing_cache)
 			}
 
 			// Clear fake LS
+#if defined(__APPLE__) || defined(__ANDROID__)
+			std::memset(ls.data() + start / 4, 0, 4 * size0);
+#else
 			std::memset(ls.data() + start / 4, 0, 4 * (size0 - 1));
+#endif
 
 			result++;
 
@@ -1464,10 +1655,12 @@ void spu_cache::initialize(bool build_existing_cache)
 				if (func_i < passed_count + sec.funcs.size())
 				{
 					const usz func_idx = func_i - passed_count;
+					const usz next_idx = func_idx + 1;
 					sec_addr = sec.vaddr;
 					func_addr = ::at32(sec.funcs, func_idx);
 					inst_data = { sec.inst_data.data(), sec.inst_data.size() };
-					next_func = sec.funcs.size() >= func_idx ? ::narrow<u32>(sec_addr + inst_data.size() * 4) : sec.funcs[func_idx];
+					const u32 sec_end = ::narrow<u32>(sec_addr + inst_data.size() * 4);
+					next_func = next_idx >= sec.funcs.size() ? sec_end : std::min<u32>(sec.funcs[next_idx], sec_end);
 					break;
 				}
 
@@ -1644,6 +1837,22 @@ void spu_cache::initialize(bool build_existing_cache)
 	}
 
 	spu_log.notice("SPU Runtime: Workers built %u programs.", built_total);
+#if (defined(__APPLE__) || defined(__ANDROID__)) && defined(ARCH_ARM64)
+	// Whether this boot's precompile hit the object cache
+	if (const auto spurt = g_fxo->try_get<spu_runtime>(); spurt && !spurt->get_obj_cache_path().empty())
+	{
+		const jit_obj_cache_stats& st = spurt->obj_cache_stats;
+		spu_log.notice("SPU object cache: hits=%u misses=%u rejected=%u not_persisted=%u written=%u write_failed=%u evicted=%u validate_ms=%.1f walk_ms=%.1f",
+			st.hits.load(), st.misses.load(), st.rejected.load(), st.not_persisted.load(), st.written.load(), st.write_failed.load(), st.evicted.load(),
+			st.validate_ns.load() / 1e6, st.walk_ns.load() / 1e6);
+#if defined(__ANDROID__) || defined(__APPLE__)
+		if (const u64 skipped = st.skipped_low_space.load())
+		{
+			spu_log.notice("SPU object cache: %u objects not written, as free space was under its margin", skipped);
+		}
+#endif
+	}
+#endif
 
 	if (Emu.IsStopped())
 	{
@@ -1665,7 +1874,15 @@ void spu_cache::initialize(bool build_existing_cache)
 	// The programs that DID build are valid and worth keeping; the rest are compiled on demand,
 	// which is the normal path for anything precompilation did not reach anyway. So report what
 	// was actually lost and fall through.
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+	if (pool_capped)
+	{
+		spu_log.notice("SPU Runtime: stopped after building %u programs, at half of JIT pool 2. The rest are compiled on demand; cached programs are kept.", built_total);
+	}
+	else if (fail_flag)
+#else
 	if (fail_flag)
+#endif
 	{
 		spu_log.error("SPU Runtime: ran out of JIT memory after building %u programs."
 			" The rest are compiled on demand; cached programs are kept.", built_total);
@@ -1719,8 +1936,213 @@ bool spu_program::operator<(const spu_program& rhs) const noexcept
 	return lhs_offs < rhs_offs;
 }
 
+#ifdef __ANDROID__
+// Why this boot must not use the persistent SPU object cache, or null.
+//
+// The debug levers below change which code is compiled or what it contains, and none of them is
+// part of the cache key, so with the cache on an object built without the lever would quietly
+// run in its place and the lever would seem to do nothing. Each counts as set the way its own
+// reader decides it (any value but empty or "0"). ARMSX3_SPU_OBJ_CACHE=0 in driver_env.txt turns
+// the cache off without a new build.
+static const char* spu_obj_cache_off_reason()
+{
+	const auto set = [](const char* v)
+	{
+		return v && *v && !(v[0] == '0' && v[1] == '\0');
+	};
+
+	if (const char* v = std::getenv("ARMSX3_SPU_OBJ_CACHE"); v && v[0] == '0')
+	{
+		return "ARMSX3_SPU_OBJ_CACHE=0";
+	}
+
+	// ARMSX3_WATCH_LS and ARMSX3_KZ3_SYNC make WRCH call the C++ DMA path instead of inlining the
+	// transfer (spu_ls_watch_enabled, kz3_sync_probe_enabled), so a cached object would bypass them.
+	for (const char* lever : {"ARMSX3_SPU_INTERP", "ARMSX3_SPU_INTERP_RANGE", "ARMSX3_SPU_TRAP_PC", "ARMSX3_SHUFB_CHECK", "ARMSX3_SHUFB_SKIP", "ARMSX3_WATCH_LS", "ARMSX3_KZ3_SYNC"})
+	{
+		if (set(std::getenv(lever)))
+		{
+			return lever;
+		}
+	}
+
+	return nullptr;
+}
+
+// The GNU build ID of the library this code is linked into, as hex, or empty when it has none.
+// The linker derives it from the library's contents, so every changed build gets a new one,
+// including a test build made from uncommitted changes, which shares its commit with the build
+// before it. Folded into the object cache key, it keeps objects from one binary away from any
+// other: the SPU codegen also lives in files that hold no build stamp of their own
+// (JITLLVM.cpp, CPUTranslator.cpp, the AArch64 GHC pass).
+[[maybe_unused]] static std::string spu_obj_cache_build_id()
+{
+	struct search_t
+	{
+		uptr addr;
+		std::string id;
+	} search{reinterpret_cast<uptr>(&spu_obj_cache_build_id), {}};
+
+	dl_iterate_phdr([](dl_phdr_info* info, usz, void* arg) -> int
+	{
+		auto& s = *static_cast<search_t*>(arg);
+		bool ours = false;
+
+		for (u32 i = 0; i < info->dlpi_phnum; i++)
+		{
+			const auto& ph = info->dlpi_phdr[i];
+
+			if (ph.p_type == PT_LOAD && s.addr >= info->dlpi_addr + ph.p_vaddr && s.addr < info->dlpi_addr + ph.p_vaddr + ph.p_memsz)
+			{
+				ours = true;
+				break;
+			}
+		}
+
+		if (!ours)
+		{
+			return 0;
+		}
+
+		for (u32 i = 0; i < info->dlpi_phnum; i++)
+		{
+			const auto& ph = info->dlpi_phdr[i];
+
+			if (ph.p_type != PT_NOTE)
+			{
+				continue;
+			}
+
+			const u8* p = reinterpret_cast<const u8*>(info->dlpi_addr + ph.p_vaddr);
+			const u8* const end = p + ph.p_memsz;
+
+			while (p + sizeof(ElfW(Nhdr)) <= end)
+			{
+				const auto& nh = *reinterpret_cast<const ElfW(Nhdr)*>(p);
+				const u8* const name = p + sizeof(ElfW(Nhdr));
+				const u8* const desc = name + ((nh.n_namesz + 3) & ~3u);
+				const u8* const next = desc + ((nh.n_descsz + 3) & ~3u);
+
+				if (next > end)
+				{
+					break;
+				}
+
+				if (nh.n_type == NT_GNU_BUILD_ID && nh.n_namesz == 4 && std::memcmp(name, "GNU", 4) == 0)
+				{
+					for (u32 j = 0; j < nh.n_descsz; j++)
+					{
+						fmt::append(s.id, "%02x", desc[j]);
+					}
+
+					return 1;
+				}
+
+				p = next;
+			}
+		}
+
+		return 1;
+	}, &search);
+
+	return search.id;
+}
+
+extern std::string g_android_private_cache_dir; // Utilities/File.cpp, set by _armsx3_setPrivateCacheDir
+
+// Where a game's SPU object cache lives. The app's private cache folder on internal storage when
+// the glue gave one: the cache is thousands of small files, which on the data folder go through
+// Android's shared storage layer one operation at a time, and on an exFAT card take a 128 KB
+// cluster each (Odin 3, 11-08: 4.4 MB of objects took 306 MB, and writing them made the first
+// boot's SPU stage 64 s against 16 s). Android also empties that folder by itself when the phone
+// runs low on space. The game's place under the data folder's cache is kept below it, so each
+// game still has its own. Without a private folder (older glue) it stays beside the game's caches.
+static std::string spu_obj_cache_parent(const std::string& game_cache)
+{
+	if (g_android_private_cache_dir.empty())
+	{
+		return game_cache;
+	}
+
+	const std::string& data_cache = fs::get_cache_dir();
+
+	if (!data_cache.empty() && game_cache.starts_with(data_cache) && game_cache.size() > data_cache.size())
+	{
+		// One folder per game, not per executable. An object is named after its SPU program's bytes,
+		// entry and start (SPULLVMRecompiler.cpp), and the key below holds everything else that
+		// shapes it, so nothing in it belongs to one executable: a game update's new executable reuses
+		// every object the old version built, and so does a game's second executable.
+		const std::string title_cache = spu_title_cache_dir(game_cache);
+		const std::string& base = title_cache.empty() ? game_cache : title_cache;
+		return g_android_private_cache_dir + "spuobj/" + base.substr(data_cache.size());
+	}
+
+	// Not under the data folder's cache: named after its whole path instead.
+	u8 digest[20];
+	sha1(reinterpret_cast<const u8*>(game_cache.data()), game_cache.size(), digest);
+	return fmt::format("%sspuobj/other/%s/", g_android_private_cache_dir, fmt::base57(digest, 16));
+}
+
+#endif
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(ARCH_ARM64))
+// The g_cfg values folded into the object cache key, packed bit for bit. The key is made once at
+// boot, but a setting can still change during play (Accurate RSX reservation access is dynamic),
+// and code compiled after such a change must neither be written under the boot key nor mixed with
+// objects built under it. Keep this in step with the folds in the spu_runtime ctor.
+static u64 spu_obj_cache_settings()
+{
+	return
+		(static_cast<u64>(g_cfg.core.spu_xfloat_accuracy.get()) & 0x7) << 0 |
+		(static_cast<u64>(g_cfg.core.spu_block_size.get()) & 0x7) << 3 |
+		(static_cast<u64>(g_cfg.core.clocks_scale.get()) & 0xfff) << 6 |
+		(static_cast<u64>(g_cfg.core.mfc_transfers_shuffling.get()) & 0x1f) << 18 |
+		(static_cast<u64>(g_cfg.core.spu_decoder.get()) & 0x7) << 23 |
+		static_cast<u64>(g_cfg.core.use_accurate_dfma.get()) << 26 |
+		static_cast<u64>(g_cfg.core.spu_accurate_reservations.get()) << 27 |
+		static_cast<u64>(g_cfg.core.spu_accurate_dma.get()) << 28 |
+		static_cast<u64>(g_cfg.core.spu_prof.get()) << 29 |
+		static_cast<u64>(g_cfg.core.spu_verification.get()) << 30 |
+		static_cast<u64>(g_cfg.core.precise_spu_verification.get()) << 31 |
+		static_cast<u64>(g_cfg.core.spu_loop_detection.get()) << 32 |
+		static_cast<u64>(g_cfg.core.mfc_debug.get()) << 33 |
+		static_cast<u64>(g_cfg.core.rsx_accurate_res_access.get()) << 34 |
+		static_cast<u64>(g_cfg.savestate.compatible_mode.get()) << 35 |
+		static_cast<u64>(g_cfg.core.spu_debug.get()) << 36
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(ARCH_ARM64))
+		| static_cast<u64>(g_cfg.core.spu_inline_interrupt_idioms.get()) << 37
+#endif
+		;
+}
+
+const std::string& spu_runtime::get_obj_cache_path() const
+{
+	if (!m_obj_cache_path.empty() && spu_obj_cache_settings() != m_obj_cache_settings)
+	{
+		static atomic_t<bool> s_told = false;
+
+		if (!s_told.exchange(true))
+		{
+			spu_log.notice("SPU object cache off for the rest of this session: a setting in its key changed during play");
+		}
+
+		static const std::string s_none;
+		return s_none;
+	}
+
+	return m_obj_cache_path;
+}
+
+#endif
 spu_runtime::spu_runtime()
 {
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(ARCH_ARM64))
+	if (g_cfg.core.spu_inline_interrupt_idioms && g_cfg.core.spu_decoder == spu_decoder_type::llvm)
+	{
+		spu_log.notice("SPU Inline Interrupt Idioms: on, %s", g_cfg.core.spu_block_size == spu_block_size_type::mega ?
+			"bid and bie compiled in line" : "bid compiled in line (bie only with SPU Block Size Mega)");
+	}
+
+#endif
 	// Drop the previous session's failed-block set.
 	//
 	// It is keyed on local-store offsets, which are per-thread 18-bit addresses that every SPU
@@ -1734,6 +2156,9 @@ spu_runtime::spu_runtime()
 	// fail to compile a block, so no other target has anything to reset.
 #ifdef ARCH_ARM64
 	spu_reset_failed_blocks();
+#ifdef SPU_ASYNC_COMPILE
+	spu_reset_async_compiles();
+#endif
 #endif
 
 	// Clear LLVM output
@@ -1755,7 +2180,7 @@ spu_runtime::spu_runtime()
 		fs::write_file(m_cache_path + "spu-ir.log", fs::rewrite);
 	}
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(ARCH_ARM64) && defined(LLVM_AVAILABLE))
 	// Persistent SPU object cache. ARM64 has no spu_fast first tier, so without this every
 	// launch re-JITs thousands of blocks -- the long boot recompile and the synchronous-compile
 	// hitching. The plumbing already exists (jit_compiler::add(module, path) installs an
@@ -1775,7 +2200,13 @@ spu_runtime::spu_runtime()
 		// so they fault as soon as a later process maps things elsewhere. Disabling the write is
 		// not enough on its own -- what is already on disk would still be read back.
 		constexpr u32 SPU_OBJ_CACHE_VERSION = 3;
+#if defined(__APPLE__) || defined(__ANDROID__)
+		// One big executable builds over 20000 objects; over the cap only the oldest go
+		constexpr usz SPU_OBJ_CACHE_MAX_FILES = 40000;
+		constexpr usz SPU_OBJ_CACHE_KEEP_FILES = 30000;
+#else
 		constexpr usz SPU_OBJ_CACHE_MAX_FILES = 12000;
+#endif
 
 		sha1_context ctx;
 		u8 key[20];
@@ -1789,6 +2220,26 @@ spu_runtime::spu_runtime()
 		const u32 version = SPU_OBJ_CACHE_VERSION;
 		fold(version);
 
+#ifdef __APPLE__
+		// A hash of the codegen sources instead of the build time, so an app update keeps the cache
+		static constexpr std::string_view s_codegen_identity = ARMSX3_SPU_CODEGEN_IDENTITY;
+		sha1_update(&ctx, reinterpret_cast<const u8*>(s_codegen_identity.data()), s_codegen_identity.size());
+
+		const u64 spu_thread_size = sizeof(spu_thread);
+		fold(spu_thread_size);
+
+#ifdef LLVM_AVAILABLE
+		static constexpr std::string_view s_llvm_version = LLVM_VERSION_STRING;
+		sha1_update(&ctx, reinterpret_cast<const u8*>(s_llvm_version.data()), s_llvm_version.size());
+#endif
+#elif defined(ARMSX3_ANDROID_SPU_CODEGEN_IDENTITY)
+		// A hash of the code that decides what SPU machine code comes out, LLVM included
+		// (android/spu_codegen_identity.py), in place of the build stamps below and the build in
+		// the Android block further down: an update that leaves that code alone keeps every
+		// player's cache, and any change to it, a header it includes or LLVM starts a fresh one.
+		static constexpr std::string_view s_codegen_identity = ARMSX3_ANDROID_SPU_CODEGEN_IDENTITY;
+		sha1_update(&ctx, reinterpret_cast<const u8*>(s_codegen_identity.data()), s_codegen_identity.size());
+#else
 		// Build stamp, so a remembered version bump is not the only thing between a new binary and
 		// the objects an old one emitted.
 		//
@@ -1816,6 +2267,7 @@ spu_runtime::spu_runtime()
 		const std::string_view codegen_stamp = spu_llvm_codegen_build_stamp();
 		sha1_update(&ctx, reinterpret_cast<const u8*>(codegen_stamp.data()), codegen_stamp.size());
 #endif
+#endif
 
 		// Settings that change the emitted IR.
 		const u32 xfloat = static_cast<u32>(g_cfg.core.spu_xfloat_accuracy.get());
@@ -1840,6 +2292,19 @@ spu_runtime::spu_runtime()
 			(static_cast<u32>(g_cfg.savestate.compatible_mode.get())      << 9);
 		fold(flags);
 
+#ifdef __APPLE__
+		// Park sites put calls into emitted code
+		const std::string park_sites = g_cfg.core.spu_poll_park_sites.to_string();
+		sha1_update(&ctx, reinterpret_cast<const u8*>(park_sites.data()), park_sites.size());
+
+		// Changes the code built for the same SPU program; folded only when on, so the key with it off stays as it was
+		if (g_cfg.core.spu_inline_interrupt_idioms)
+		{
+			const u32 inline_idioms = 1;
+			fold(inline_idioms);
+		}
+
+#endif
 		// Device-variable inputs. The HW bits reach the JIT through setMAttrs, and sha3 in
 		// particular auto-selects eor3/xar from plain XOR/rotate IR with no intrinsic gate, so
 		// it changes object bytes. tsc_freq is baked in as the decrementer divisor.
@@ -1854,9 +2319,75 @@ spu_runtime::spu_runtime()
 		const std::string cpu = jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string());
 		sha1_update(&ctx, reinterpret_cast<const u8*>(cpu.data()), cpu.size());
 
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+		// The decoder changes spu_interpreter.obj; the literal matches PPUThread.cpp's cache key
+		const u32 spu_decoder = static_cast<u32>(g_cfg.core.spu_decoder.get());
+		fold(spu_decoder);
+		static constexpr std::string_view s_jit_codegen = "arm64_codegen_v14";
+		sha1_update(&ctx, reinterpret_cast<const u8*>(s_jit_codegen.data()), s_jit_codegen.size());
+
+#endif
+#ifdef __ANDROID__
+		// Also in the Android key since the cache started writing (11-08):
+		// - the JIT feature bits not folded above: setMAttrs also reads SVE, SVE2 and SHA512
+		//   (+sha3 needs SHA512 as well as SHA3, JITLLVM.cpp), so a card moved to another
+		//   phone gets its own dir;
+		// - the SPU decoder, which changes spu_interpreter.obj (the interpreter it builds);
+		// - the app's commit, so a build whose JIT setup (JITLLVM.cpp) or translator helpers
+		//   (CPUTranslator.cpp) changed never reads objects an older build wrote, even when
+		//   neither file holding a build stamp was recompiled.
+		const u32 hw2 =
+			(static_cast<u32>(utils::has_sve())    << 0) |
+			(static_cast<u32>(utils::has_sve2())   << 1) |
+			(static_cast<u32>(utils::has_sha512()) << 2);
+		fold(hw2);
+		const u32 spu_decoder = static_cast<u32>(g_cfg.core.spu_decoder.get());
+		fold(spu_decoder);
+		// The translator takes the SVE paths only at a 128-bit vector length (CPUTranslator.cpp),
+		// and SPU Debug stores block hashes into the emitted code the way SPU Profiler does.
+		// sve_length() executes an SVE instruction, so only a core with SVE may ask.
+		const s32 sve_bits = utils::has_sve() ? utils::sve_length() : 0;
+		fold(sve_bits);
+		const u32 spu_debug = static_cast<u32>(g_cfg.core.spu_debug.get());
+		fold(spu_debug);
+
+		// SPU Inline Interrupt Idioms changes the code built for the same SPU program. Folded only when
+		// on, so with it off the key is made of what it was made of before the setting existed.
+		if (g_cfg.core.spu_inline_interrupt_idioms)
+		{
+			const u32 inline_idioms = 1;
+			fold(inline_idioms);
+		}
+#ifdef ARMSX3_ANDROID_SPU_CODEGEN_IDENTITY
+		spu_log.notice("SPU object cache key: codegen %s", ARMSX3_ANDROID_SPU_CODEGEN_IDENTITY);
+#else
+		const auto [app_commit, app_hash] = rpcs3::get_commit_and_hash();
+		sha1_update(&ctx, reinterpret_cast<const u8*>(app_commit.data()), app_commit.size());
+		sha1_update(&ctx, reinterpret_cast<const u8*>(app_hash.data()), app_hash.size());
+
+		// The exact binary as well (see spu_obj_cache_build_id).
+		const std::string build_id = spu_obj_cache_build_id();
+		sha1_update(&ctx, reinterpret_cast<const u8*>(build_id.data()), build_id.size());
+		spu_log.notice("SPU object cache key: build %s, commit %s-%s", build_id.empty() ? "(no build ID)" : build_id, app_commit, app_hash);
+#endif
+
+#endif
+		// The key's settings as they are now, so a change during play turns the cache off (get_obj_cache_path)
+		m_obj_cache_settings = spu_obj_cache_settings();
+
 		sha1_finish(&ctx, key);
 
+#ifdef __ANDROID__
+		const std::string obj_parent = spu_obj_cache_parent(m_cache_path);
+		m_obj_cache_path = obj_parent + fmt::format("spuobj-v%u-%s/", SPU_OBJ_CACHE_VERSION, fmt::base57(key, 16));
+#elif defined(__APPLE__)
+		// Kept per game, as on Android: a game update's new executable reuses the old version's objects
+		const std::string title_cache = spu_title_cache_dir(m_cache_path);
+		const std::string obj_parent = title_cache.empty() ? m_cache_path : title_cache;
+		m_obj_cache_path = obj_parent + fmt::format("spuobj-v%u-%s/", SPU_OBJ_CACHE_VERSION, fmt::base57(key, 16));
+#else
 		m_obj_cache_path = m_cache_path + fmt::format("spuobj-v%u-%s/", SPU_OBJ_CACHE_VERSION, fmt::base57(key, 16));
+#endif
 
 		// Drop keyed directories left by other builds.
 		//
@@ -1864,21 +2395,129 @@ spu_runtime::spu_runtime()
 		// the superseded ones would stay forever, and an SPU object cache runs to hundreds of
 		// megabytes per title. Only siblings this code named are touched. Names are collected
 		// before anything is removed: fs::dir is a live handle on the directory being modified.
-		std::vector<std::string> stale_caches;
+#ifdef __APPLE__
+		// The two most recently used other directories stay, so toggling a setting back rebuilds nothing
+		constexpr usz SPU_OBJ_CACHE_KEEP_DIRS = 2;
 
-		for (auto&& entry : fs::dir(m_cache_path))
+		// Objects in the executables' own folders, the old layout, move up; this executable's go first
+		if (obj_parent != m_cache_path)
 		{
-			if (entry.is_directory && entry.name.starts_with("spuobj-") && m_cache_path + entry.name + "/" != m_obj_cache_path)
+			std::vector<std::string> exec_dirs{m_cache_path};
+
+			for (auto&& entry : fs::dir(obj_parent))
 			{
-				stale_caches.push_back(entry.name);
+				if (entry.is_directory && entry.name.starts_with("ppu-") && obj_parent + entry.name + "/" != m_cache_path)
+				{
+					exec_dirs.push_back(obj_parent + entry.name + "/");
+				}
+			}
+
+			for (const std::string& dir : exec_dirs)
+			{
+				std::vector<std::string> old_caches;
+
+				for (auto&& entry : fs::dir(dir))
+				{
+					if (entry.is_directory && entry.name.starts_with("spuobj-"))
+					{
+						old_caches.push_back(entry.name);
+					}
+				}
+
+				for (const std::string& name : old_caches)
+				{
+					if (fs::rename(dir + name, obj_parent + name, false))
+					{
+						spu_log.notice("Moved SPU object cache to the game's folder: %s%s", dir, name);
+						continue;
+					}
+
+					spu_log.notice("Removing SPU object cache from an executable's folder: %s%s", dir, name);
+					fs::remove_all(dir + name + "/");
+				}
 			}
 		}
 
-		for (const std::string& name : stale_caches)
+		std::vector<std::pair<s64, std::string>> other_caches;
+
+		for (auto&& entry : fs::dir(obj_parent))
 		{
-			spu_log.notice("Removing SPU object cache from another build: %s", name);
-			fs::remove_all(m_cache_path + name + "/");
+			if (entry.is_directory && entry.name.starts_with("spuobj-") && obj_parent + entry.name + "/" != m_obj_cache_path)
+			{
+				other_caches.emplace_back(entry.mtime, entry.name);
+			}
 		}
+
+		std::sort(other_caches.begin(), other_caches.end(), std::greater<>());
+
+		for (usz i = 0; i < other_caches.size(); i++)
+		{
+			const std::string& name = other_caches[i].second;
+
+			if (i < SPU_OBJ_CACHE_KEEP_DIRS)
+			{
+				spu_log.notice("Keeping SPU object cache from another build: %s", name);
+				continue;
+			}
+
+			spu_log.notice("Removing SPU object cache from another build: %s", name);
+			fs::remove_all(obj_parent + name + "/");
+		}
+
+		// Picking a directory is a use of it; a new directory gets its mtime from create_path below.
+		const s64 now = std::time(nullptr);
+		fs::utime(m_obj_cache_path, now, now);
+#else
+		// Other builds' directories go where the cache lives now, and so does every one left in the
+		// game's cache under the data folder, where it lived before 11-08.
+		const auto drop_other_caches = [&](const std::string& dir)
+		{
+			std::vector<std::string> stale_caches;
+
+			for (auto&& entry : fs::dir(dir))
+			{
+				if (entry.is_directory && entry.name.starts_with("spuobj-") && dir + entry.name + "/" != m_obj_cache_path)
+				{
+					stale_caches.push_back(entry.name);
+				}
+			}
+
+			for (const std::string& name : stale_caches)
+			{
+				spu_log.notice("Removing SPU object cache from another build: %s%s", dir, name);
+				fs::remove_all(dir + name + "/");
+			}
+		};
+
+		drop_other_caches(obj_parent);
+
+		// Until 11-10 the objects were kept per executable, one folder further down. Those folders
+		// go too, each executable's folder with them once empty. Only this game's folder in the
+		// app's private cache is walked.
+		if (!g_android_private_cache_dir.empty() && obj_parent.starts_with(g_android_private_cache_dir))
+		{
+			std::vector<std::string> exec_dirs;
+
+			for (auto&& entry : fs::dir(obj_parent))
+			{
+				if (entry.is_directory && entry.name.starts_with("ppu-"))
+				{
+					exec_dirs.push_back(obj_parent + entry.name + "/");
+				}
+			}
+
+			for (const std::string& dir : exec_dirs)
+			{
+				drop_other_caches(dir);
+				fs::remove_dir(dir);
+			}
+		}
+
+		if (obj_parent != m_cache_path)
+		{
+			drop_other_caches(m_cache_path);
+		}
+#endif
 
 		if (!fs::create_path(m_obj_cache_path))
 		{
@@ -1888,25 +2527,71 @@ spu_runtime::spu_runtime()
 		{
 			// Bounded storage. Counted once here, single-threaded, before any compile worker
 			// starts writing; the writers share no index and never evict, so a mid-session
-			// count would race. Over the cap the whole keyed dir is dropped and rebuilt rather
-			// than evicting piecemeal -- there is no recency information to evict on.
+			// count would race. Over the cap the objects written longest ago go first, by the
+			// file's write time, down to the keep count, so a title with more objects than the
+			// cap does not drop and rebuild its whole cache on every boot.
 			usz file_count = 0;
+#if defined(__APPLE__) || defined(__ANDROID__)
+			// The write time of each object, so the oldest can go first.
+			std::vector<std::pair<s64, std::string>> objects;
+#endif
 
 			for (auto&& entry : fs::dir(m_obj_cache_path))
 			{
 				if (!entry.is_directory)
 				{
 					file_count++;
+#if defined(__APPLE__) || defined(__ANDROID__)
+					objects.emplace_back(entry.mtime, entry.name);
+#endif
 				}
 			}
 
 			if (file_count > SPU_OBJ_CACHE_MAX_FILES)
 			{
+#if defined(__APPLE__) || defined(__ANDROID__)
+				std::sort(objects.begin(), objects.end());
+				const usz drop = file_count - SPU_OBJ_CACHE_KEEP_FILES;
+
+				for (usz i = 0; i < drop; i++)
+				{
+					fs::remove_file(m_obj_cache_path + objects[i].second);
+				}
+
+				spu_log.notice("SPU object cache over %u files: removed the %u oldest.", SPU_OBJ_CACHE_MAX_FILES, drop);
+				obj_cache_stats.evicted.store(drop);
+				file_count = SPU_OBJ_CACHE_KEEP_FILES;
+#else
 				spu_log.notice("SPU object cache over %u files, rebuilding.", SPU_OBJ_CACHE_MAX_FILES);
 				fs::remove_all(m_obj_cache_path, false);
+#endif
 			}
 
 			spu_log.notice("SPU object cache: %s (%u files)", m_obj_cache_path, file_count);
+		}
+
+#ifdef __ANDROID__
+		if (const char* why = spu_obj_cache_off_reason(); why && !m_obj_cache_path.empty())
+		{
+			spu_log.notice("SPU object cache off for this boot: %s is set", why);
+			m_obj_cache_path.clear();
+		}
+#endif
+
+		// Saves come before the cache: a failed write is fatal (an ensure in fs::file::write), and
+		// the cache writes a file for every new block during play, so below this much free space
+		// the boot compiles as before and uses no cache. Each write also keeps 512 MB free
+		// (JITLLVM.cpp), Android's own "storage low" line on large phones, and the whole cache is
+		// about 10 MB for a game of 2442 functions on Android's internal storage (11-08), so 1 GB
+		// is room to start.
+		constexpr u64 SPU_OBJ_CACHE_MIN_FREE = 1ull << 30;
+		fs::device_stat free_stat{};
+
+		if (!m_obj_cache_path.empty() && (!fs::statfs(m_obj_cache_path, free_stat) || free_stat.avail_free < SPU_OBJ_CACHE_MIN_FREE))
+		{
+			spu_log.notice("SPU object cache off for this boot: %u MB free, under the %u MB it keeps for saves",
+				free_stat.avail_free >> 20, SPU_OBJ_CACHE_MIN_FREE >> 20);
+			m_obj_cache_path.clear();
 		}
 	}
 #endif
@@ -2010,6 +2695,16 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 		// Raw assembly pointer
 		u8* raw = wxptr;
 
+#ifdef __APPLE__
+		// The JIT block is mapped twice: stores go through the writable alias, while raw and every
+		// address computed from it stay execute addresses, so branches and the flush aim at code.
+		// Only an address inside the block has an alias; anything else is written directly.
+		auto rw = [](u8* p) -> u8*
+		{
+			return utils::jit_view_of(p) == utils::jit_view::execute ? utils::jit_rw(p) : p;
+		};
+
+#endif
 		auto make_jump = [&](asmjit::arm::CondCode op, auto target)
 		{
 			// 36 bytes
@@ -2017,6 +2712,67 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 			const u64 taddr = target ? reinterpret_cast<u64>(target) : reinterpret_cast<u64>(tr_dispatch);
 
 			// ldr x9, #16 -> ldr x9, taddr
+#ifdef __APPLE__
+			*rw(raw++) = 0x89;
+			*rw(raw++) = 0x00;
+			*rw(raw++) = 0x00;
+			*rw(raw++) = 0x58;
+
+			if (op == asmjit::arm::CondCode::kAlways)
+			{
+				// br x9
+				*rw(raw++) = 0x20;
+				*rw(raw++) = 0x01;
+				*rw(raw++) = 0x1F;
+				*rw(raw++) = 0xD6;
+
+				// nop
+				*rw(raw++) = 0x1F;
+				*rw(raw++) = 0x20;
+				*rw(raw++) = 0x03;
+				*rw(raw++) = 0xD5;
+
+				// nop
+				*rw(raw++) = 0x1F;
+				*rw(raw++) = 0x20;
+				*rw(raw++) = 0x03;
+				*rw(raw++) = 0xD5;
+			}
+			else
+			{
+				// b.COND #8 -> b.COND do_branch
+				switch (op)
+				{
+				case asmjit::arm::CondCode::kUnsignedLT:
+					*rw(raw++) = 0x43;
+					break;
+				case asmjit::arm::CondCode::kUnsignedGT:
+					*rw(raw++) = 0x48;
+					break;
+				default:
+					asm("brk 0x42");
+				}
+
+				*rw(raw++) = 0x00;
+				*rw(raw++) = 0x00;
+				*rw(raw++) = 0x54;
+
+				// b #16 -> b cont
+				*rw(raw++) = 0x04;
+				*rw(raw++) = 0x00;
+				*rw(raw++) = 0x00;
+				*rw(raw++) = 0x14;
+
+				// do_branch: br x9
+				*rw(raw++) = 0x20;
+				*rw(raw++) = 0x01;
+				*rw(raw++) = 0x1f;
+				*rw(raw++) = 0xD6;
+			}
+
+			// taddr
+			std::memcpy(rw(raw), &taddr, 8);
+#else
 			*raw++ = 0x89;
 			*raw++ = 0x00;
 			*raw++ = 0x00;
@@ -2076,6 +2832,7 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 
 			// taddr
 			std::memcpy(raw, &taddr, 8);
+#endif
 			raw += 8;
 
 			// cont: next instruction
@@ -2207,7 +2964,11 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 				//	Rewrite jump address
 				{
 					u64 raw64 = reinterpret_cast<u64>(raw);
+#ifdef __APPLE__
+					memcpy(rw(w.rel32 - 8), &raw64, 8);
+#else
 					memcpy(w.rel32 - 8, &raw64, 8);
+#endif
 				}
 #else
 #error "Unimplemented"
@@ -2302,6 +3063,28 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 				}
 #elif defined(ARCH_ARM64)
 				// ldr w9, #8
+#ifdef __APPLE__
+				*rw(raw++) = 0x49;
+				*rw(raw++) = 0x00;
+				*rw(raw++) = 0x00;
+				*rw(raw++) = 0x18;
+
+				// b #8
+				*rw(raw++) = 0x02;
+				*rw(raw++) = 0x00;
+				*rw(raw++) = 0x00;
+				*rw(raw++) = 0x14;
+
+				// cmp_lsa
+				std::memcpy(rw(raw), &cmp_lsa, 4);
+				raw += 4;
+
+				// ldr w1, [x7, x9]
+				*rw(raw++) = 0xE1;
+				*rw(raw++) = 0x68;
+				*rw(raw++) = 0x69;
+				*rw(raw++) = 0xB8;
+#else
 				*raw++ = 0x49;
 				*raw++ = 0x00;
 				*raw++ = 0x00;
@@ -2322,6 +3105,7 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 				*raw++ = 0x68;
 				*raw++ = 0x69;
 				*raw++ = 0xB8;
+#endif
 #else
 #error "Unimplemented"
 #endif
@@ -2334,6 +3118,28 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 			raw += 4;
 #elif defined(ARCH_ARM64)
 			// ldr w9, #8
+#ifdef __APPLE__
+			*rw(raw++) = 0x49;
+			*rw(raw++) = 0x00;
+			*rw(raw++) = 0x00;
+			*rw(raw++) = 0x18;
+
+			// b #8
+			*rw(raw++) = 0x02;
+			*rw(raw++) = 0x00;
+			*rw(raw++) = 0x00;
+			*rw(raw++) = 0x14;
+
+			// x
+			std::memcpy(rw(raw), &x, 4);
+			raw += 4;
+
+			// cmp w1, w9
+			*rw(raw++) = 0x3f;
+			*rw(raw++) = 0x00;
+			*rw(raw++) = 0x09;
+			*rw(raw++) = 0x6B;
+#else
 			*raw++ = 0x49;
 			*raw++ = 0x00;
 			*raw++ = 0x00;
@@ -2354,6 +3160,7 @@ spu_function_t spu_runtime::rebuild_ubertrampoline(u32 id_inst)
 			*raw++ = 0x00;
 			*raw++ = 0x09;
 			*raw++ = 0x6B;
+#endif
 #else
 #error "Unimplemented"
 #endif
@@ -2595,13 +3402,54 @@ spu_function_t spu_runtime::make_branch_patchpoint(u16 data) const
 
 	return reinterpret_cast<spu_function_t>(raw);
 #elif defined(ARCH_ARM64)
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 	pthread_jit_write_protect_np(false);
 #endif
 
 	u8* const patch_fn = ensure(jit_runtime::alloc(36, 16));
 	u8* raw = patch_fn;
 
+#ifdef __APPLE__
+	// Stores go through the writable alias; patch_fn and raw stay execute addresses, as above
+	auto rw = [](u8* p) -> u8*
+	{
+		return utils::jit_view_of(p) == utils::jit_view::execute ? utils::jit_rw(p) : p;
+	};
+
+	// adr x21, #16
+	*rw(raw++) = 0x95;
+	*rw(raw++) = 0x00;
+	*rw(raw++) = 0x00;
+	*rw(raw++) = 0x10;
+
+	// nop x3
+	for (int i = 0; i < 3; i++)
+	{
+		*rw(raw++) = 0x1F;
+		*rw(raw++) = 0x20;
+		*rw(raw++) = 0x03;
+		*rw(raw++) = 0xD5;
+	}
+
+	// ldr x9, #8
+	*rw(raw++) = 0x49;
+	*rw(raw++) = 0x00;
+	*rw(raw++) = 0x00;
+	*rw(raw++) = 0x58;
+
+	// br x9
+	*rw(raw++) = 0x20;
+	*rw(raw++) = 0x01;
+	*rw(raw++) = 0x1F;
+	*rw(raw++) = 0xD6;
+
+	u64 branch_target = reinterpret_cast<u64>(tr_branch);
+	std::memcpy(rw(raw), &branch_target, 8);
+	raw += 8;
+
+	*rw(raw++) = static_cast<u8>(data >> 8);
+	*rw(raw++) = static_cast<u8>(data & 0xff);
+#else
 	// adr x21, #16
 	*raw++ = 0x95;
 	*raw++ = 0x00;
@@ -2635,8 +3483,9 @@ spu_function_t spu_runtime::make_branch_patchpoint(u16 data) const
 
 	*raw++ = static_cast<u8>(data >> 8);
 	*raw++ = static_cast<u8>(data & 0xff);
+#endif
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 	pthread_jit_write_protect_np(true);
 #endif
 
@@ -2670,8 +3519,13 @@ spu_recompiler_base::~spu_recompiler_base()
 // (ESRCH); the install, or the boot, then waits forever. It only happened while a raw SPU was
 // compiling new code, and a run with that code already cached went through (Odin 3, 10-19).
 // Holding every other guest thread for the length of the compile makes it take no time as far as
-// the game's threads can tell. The guest clock still moves: the JITs bake the timebase offset, so
-// winding it back is not safe.
+// the game's threads can tell.
+#ifdef __APPLE__
+// The guest clocks are wound back by the compile time while everyone is still held, so a game's
+// own timeouts do not see the compile either.
+void amend_guest_time_for_pause(u64 paused_us);
+#endif
+
 static spu_function_t compile_spu_llvm_paused(spu_thread& spu, const spu_program& program)
 {
 	static thread_local bool t_logged = false;
@@ -2681,7 +3535,14 @@ static spu_function_t compile_spu_llvm_paused(spu_thread& spu, const spu_program
 	// while we are parked, so the compiler is still only used by one thread at a time.
 	const auto func = cpu_thread::suspend_all(&spu, {}, [&]
 	{
+#ifdef __APPLE__
+		const u64 compile_start = get_system_time();
+		auto compiled = compile_spu_llvm_with_retry(spu.jit, program);
+		amend_guest_time_for_pause(get_system_time() - compile_start);
+		return compiled;
+#else
 		return compile_spu_llvm_with_retry(spu.jit, program);
+#endif
 	});
 
 	const u64 took = get_system_time() - start;
@@ -2699,6 +3560,160 @@ static spu_function_t compile_spu_llvm_paused(spu_thread& spu, const spu_program
 }
 #endif
 
+#ifdef SPU_ASYNC_COMPILE
+// No fast tier on ARM64, so new code compiles in the background and its range is interpreted meanwhile
+static bool spu_async_compile_enabled()
+{
+	return g_cfg.core.spu_decoder == spu_decoder_type::llvm && !g_cfg.core.spu_compile_pause;
+}
+
+static u64 spu_async_key(const spu_program& p)
+{
+	u64 h = 0xcbf29ce484222325ull ^ (u64{p.entry_point} << 32 | p.lower_bound);
+	for (const u32 w : p.data)
+	{
+		h = (h ^ w) * 0x100000001b3ull;
+	}
+	return h;
+}
+
+static std::pair<u32, u32> spu_async_pending_range(u32 pc)
+{
+	reader_lock lock(s_spu_async_mutex);
+	for (const auto& r : s_spu_async_pending)
+	{
+		if (pc >= r.first && pc < r.second)
+		{
+			return r;
+		}
+	}
+	return {};
+}
+
+struct spu_async_worker
+{
+	lf_queue<spu_program> queue;
+
+	void operator()()
+	{
+		std::unique_ptr<spu_recompiler_base> compiler;
+
+		while (thread_ctrl::state() != thread_state::aborting)
+		{
+			for (auto&& prog : queue.pop_all())
+			{
+				if (thread_ctrl::state() == thread_state::aborting)
+				{
+					break;
+				}
+
+				if (!compiler)
+				{
+					compiler = spu_recompiler_base::make_llvm_recompiler();
+					compiler->init();
+				}
+
+				// compile() reads the analyser state, so analyse on this compiler first; a failure marks the block
+				if (const spu_program again = analyse_spu_llvm_program(*compiler, prog); again == prog)
+				{
+					compile_spu_llvm_with_retry(compiler, again);
+				}
+
+				const std::pair<u32, u32> range{prog.lower_bound, prog.lower_bound + ::size32(prog.data) * 4};
+				std::lock_guard lock(s_spu_async_mutex);
+				if (const auto it = std::find(s_spu_async_pending.begin(), s_spu_async_pending.end(), range); it != s_spu_async_pending.end())
+				{
+					s_spu_async_pending.erase(it);
+				}
+			}
+
+			thread_ctrl::wait_on(queue.get_wait_atomic(), 0);
+		}
+	}
+};
+
+struct spu_async_compilers
+{
+	std::unique_ptr<named_thread_group<spu_async_worker>> workers;
+	atomic_t<u32> next = 0;
+
+	spu_async_compilers()
+	{
+		// Constructed first, destroyed last: the workers install into the runtime until they stop
+		g_fxo->init<spu_cache>();
+		g_fxo->init<spu_runtime>();
+
+		if (g_cfg.core.spu_decoder == spu_decoder_type::llvm)
+		{
+			workers = std::make_unique<named_thread_group<spu_async_worker>>("SPU Async Compiler ", 2);
+		}
+	}
+};
+
+// True when the thread was sent to the interpreter (the caller returns), false to compile in line
+static bool spu_async_dispatch(spu_thread& spu, std::unique_ptr<spu_recompiler_base>& jit)
+{
+	if (!spu_async_compile_enabled())
+	{
+		return false;
+	}
+
+	auto range = spu_async_pending_range(spu.pc);
+
+	if (!range.second)
+	{
+		auto program = jit->analyse(spu._ptr<u32>(0), spu.pc);
+
+		if (program.data.empty())
+		{
+			return false;
+		}
+
+		auto& async = g_fxo->get<spu_async_compilers>();
+
+		if (!async.workers)
+		{
+			return false;
+		}
+
+		range = {program.lower_bound, program.lower_bound + ::size32(program.data) * 4};
+
+		{
+			std::lock_guard lock(s_spu_async_mutex);
+
+			// Queued before and finished: compiled already, or it failed and is marked; the in-line path handles both
+			if (!s_spu_async_queued.emplace(spu_async_key(program)).second)
+			{
+				return false;
+			}
+
+			s_spu_async_pending.push_back(range);
+		}
+
+		if (!s_spu_async_logged.exchange(true))
+		{
+			spu_log.notice("SPU: new code at 0x%05x compiles in the background, and the SPU interprets it meanwhile instead of waiting.", program.entry_point);
+		}
+
+		const u32 i = async.next++ % 2;
+		(async.workers->begin() + i)->queue.push(std::move(program));
+	}
+
+	spu.interp_fallback_begin = range.first;
+	spu.interp_fallback_end = range.second;
+	ensure(spu.interp_fallback_end > spu.interp_fallback_begin);
+	spu.interp_fallback = true;
+	// As spu_run_interp_fallback: cpu_task clears it, and an escape skips anything after the interpreter
+	spu.allow_interrupts_in_cpu_work = true;
+	// This range becomes compiled code while it runs: see old_interpreter
+	t_spu_async_interp = true;
+	t_spu_async_backedges = 0;
+	spu_recompiler_base::old_interpreter(spu, spu._ptr<u8>(0), nullptr);
+	spu_runtime::g_escape(&spu);
+	return true;
+}
+
+#endif
 void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 {
 	// If code verification failed from a patched patchpoint, clear it with a dispatcher jump
@@ -2741,11 +3756,20 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 
 		const u64 target = reinterpret_cast<u64>(spu_runtime::tr_all);
 		std::memcpy(bytes + 8, &target, 8);
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 		pthread_jit_write_protect_np(false);
 #endif
+#ifdef __APPLE__
+		// The site is rewritten in place through the writable alias; rip stays the execute address
+		auto rw = [](u8* p) -> u8*
+		{
+			return utils::jit_view_of(p) == utils::jit_view::execute ? utils::jit_rw(p) : p;
+		};
+		atomic_storage<u128>::release(*reinterpret_cast<u128*>(rw(rip)), result);
+#else
 		atomic_storage<u128>::release(*reinterpret_cast<u128*>(rip), result);
-#if defined(__APPLE__)
+#endif
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 		pthread_jit_write_protect_np(true);
 #endif
 
@@ -2797,9 +3821,16 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 		spu_run_interp_fallback(spu);
 		return;
 	}
+#ifdef SPU_ASYNC_COMPILE
+
+	if (spu_async_dispatch(spu, spu.jit))
+	{
+		return;
+	}
+#endif
 #endif
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 	pthread_jit_write_protect_np(false);
 #endif
 	auto program = spu.jit->analyse(spu._ptr<u32>(0), spu.pc);
@@ -2814,7 +3845,7 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 #ifdef ARCH_ARM64
 		if (spu_interpreter_fallback_available())
 		{
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 			pthread_jit_write_protect_np(true);
 #endif
 			// The analysed extent is in scope here, so a block that reached the fallback without
@@ -2838,7 +3869,7 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 			spu_log.trace("Called from 0x%x", _info._u32[2] - 4);
 		}
 	}
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 	pthread_jit_write_protect_np(true);
 #endif
 
@@ -2928,11 +3959,20 @@ void spu_recompiler_base::branch(spu_thread& spu, void*, u8* rip)
 
 	const u64 target = reinterpret_cast<u64>(func);
 	std::memcpy(bytes + 8, &target, 8);
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 	pthread_jit_write_protect_np(false);
 #endif
+#ifdef __APPLE__
+	// The site is rewritten in place through the writable alias; rip stays the execute address
+	auto rw = [](u8* p) -> u8*
+	{
+		return utils::jit_view_of(p) == utils::jit_view::execute ? utils::jit_rw(p) : p;
+	};
+	atomic_storage<u128>::release(*reinterpret_cast<u128*>(rw(rip)), result);
+#else
 	atomic_storage<u128>::release(*reinterpret_cast<u128*>(rip), result);
-#if defined(__APPLE__)
+#endif
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 	pthread_jit_write_protect_np(true);
 #endif
 
@@ -2996,8 +4036,52 @@ void spu_recompiler_base::old_interpreter(spu_thread& spu, void* ls, u8* /*rip*/
 		}
 
 		const u32 op = *reinterpret_cast<const be_t<u32>*>(base + spu.pc);
+#ifdef __APPLE__
+		if (spu.interp_fallback && g_cfg.core.spu_block_size != spu_block_size_type::safe)
+		{
+			switch (g_spu_itype.decode(op))
+			{
+			case spu_itype::BRSL:
+			case spu_itype::BRASL:
+			case spu_itype::BISL:
+			case spu_itype::BISLED:
+				// A compiled return trusts the stack mirror entry at this sp, and only a compiled call refreshes it
+				spu.stack_mirror[(spu.gpr[1]._u32[3] & 0x3fff0) >> 4] = v128::from64p(umax);
+				break;
+			default: break;
+			}
+		}
+#endif
+#ifdef SPU_ASYNC_COMPILE
+		const u32 pc_before = spu.pc;
+#endif
 		if (table.decode(op)(spu, {op}))
 			spu.pc += 4;
+
+#ifdef SPU_ASYNC_COMPILE
+		// A loop that started here while its range compiled in the background leaves at a loop head
+		// once that compile is done, and the dispatcher takes it from there with compiled code (it
+		// compiles the loop head as a program of its own first if it has to). Without this the
+		// interpreter kept a loop until execution left the range, so a job whose main loop began
+		// a moment before its code was ready ran all of it ten to fifty times slower, however soon
+		// the compile finished. Checked on every 256th backward branch: the lookup takes a lock.
+		if (spu.pc <= pc_before && t_spu_async_interp && spu.interp_fallback) [[unlikely]]
+		{
+			if ((++t_spu_async_backedges & 255) == 0 && !spu_async_range_pending(spu.interp_fallback_begin, spu.interp_fallback_end))
+			{
+				static atomic_t<bool> s_logged{false};
+
+				if (!s_logged.exchange(true))
+				{
+					spu_log.notice("SPU: a loop at 0x%05x left the interpreter for compiled code once its background compile finished.", spu.pc);
+				}
+
+				spu.interp_fallback = false;
+				t_spu_async_interp = false;
+				break;
+			}
+		}
+#endif
 	}
 }
 
@@ -3079,12 +4163,12 @@ std::vector<u32> spu_thread::discover_functions(u32 base_addr, std::span<const u
 
 		const u32 func = op_branch_targets(addr, op)[0];
 
-		if (func == umax || addr + 4 == func || func == addr || std::count(addrs.begin(), addrs.end(), func))
+		if (func == umax || addr + 4 == func || func == addr || std::ranges::contains(addrs, func))
 		{
 			continue;
 		}
 
-		if (std::count(calls.begin(), calls.end(), func))
+		if (std::ranges::contains(calls, func))
 		{
 			// Cannot call another call instruction (link is overwritten)
 			continue;
@@ -3115,7 +4199,7 @@ std::vector<u32> spu_thread::discover_functions(u32 base_addr, std::span<const u
 
 			const u32 target = op_branch_targets(next, op)[0];
 
-			if (target == umax || addr + 4 == target || target == addr || std::count(addrs.begin(), addrs.end(), target))
+			if (target == umax || addr + 4 == target || target == addr || std::ranges::contains(addrs, target))
 			{
 				break;
 			}
@@ -3183,7 +4267,7 @@ std::vector<u32> spu_thread::discover_functions(u32 base_addr, std::span<const u
 
 			addr = SPU_LS_SIZE + 4; // Terminate the next condition, no further checks needed
 
-			if (std::count(addrs.begin(), addrs.end(), func))
+			if (std::ranges::contains(addrs, func))
 			{
 				break;
 			}
@@ -3234,7 +4318,7 @@ std::vector<u32> spu_thread::discover_functions(u32 base_addr, std::span<const u
 				continue;
 			}
 
-			if (std::count(addrs.begin(), addrs.end(), func))
+			if (std::ranges::contains(addrs, func))
 			{
 				break;
 			}
@@ -3768,6 +4852,21 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 				spu_log.error("[0x%x] Invalid interrupt flags (DE)", pos);
 			}
 
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(ARCH_ARM64))
+			if (type == spu_itype::BI && (op.d || (op.e && g_cfg.core.spu_block_size == spu_block_size_type::mega)) && g_cfg.core.spu_inline_interrupt_idioms)
+			{
+				// ARMSX3: SPU Inline Interrupt Idioms. A block that starts inside the one holding this
+				// branch gets the branch analysed again, maybe without the constant or after a SYNC: drop
+				// the edge to the next instruction that the idiom paths below may have made on an earlier
+				// pass. They make it again if they still apply; otherwise the next block would keep a
+				// predecessor that does not branch to it
+				if (const auto found = m_preds.find(pos + 4); found != m_preds.end())
+				{
+					std::erase(found->second, pos);
+				}
+			}
+
+#endif
 			const auto af = vflags[op.ra];
 			const auto av = values[op.ra];
 			const bool sl = type == spu_itype::BISL || type == spu_itype::BISLED;
@@ -3821,9 +4920,43 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 				if (type == spu_itype::BI && target == pos + 4 && op.d)
 				{
 					// Disable interrupts idiom
+#ifdef __ANDROID__
+					// ARMSX3: with SPU Inline Interrupt Idioms on, Android takes the Apple path below, and the
+					// LLVM recompiler then checks the address at run time (BI). Not after a SYNC in the same
+					// block, after which the analyser follows no indirect branch (jump tables, Giga calls)
+					// either, nor with the E flag set as well (invalid, logged above), whose branch also
+					// checks for interrupts. Otherwise the branch leaves the function as before
+					if (!g_cfg.core.spu_inline_interrupt_idioms || sync || op.e)
+					{
+						break;
+					}
+
+#endif
+#if defined(__APPLE__) || defined(__ANDROID__)
+					// Both recompilers take this path only when m_targets holds pos+4, and pos+4 must be a block for the target prune to keep it
+					m_targets[pos].push_back(target);
+					add_block(target);
+					next_block();
+#endif
 					break;
 				}
 
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(ARCH_ARM64))
+				if (type == spu_itype::BI && target == pos + 4 && op.e && !sync && g_cfg.core.spu_inline_interrupt_idioms && g_cfg.core.spu_block_size == spu_block_size_type::mega)
+				{
+					// ARMSX3: enable interrupts idiom, with SPU Inline Interrupt Idioms on. The function is
+					// not cut at the next instruction: to the rest of the analysis this is a conditional
+					// indirect branch, as a biz is, that goes on to the next instruction or leaves (for the
+					// interrupt handler, or where the register points). The LLVM recompiler decides at run
+					// time (BI). Mega only: Giga already keeps the code after it in the function, as an entry
+					m_targets[pos].push_back(target);
+					m_targets[pos].push_back(SPU_LS_SIZE);
+					add_block(target);
+					next_block();
+					break;
+				}
+
+#endif
 				m_targets[pos].push_back(target);
 
 				if (g_cfg.core.spu_block_size == spu_block_size_type::giga)
@@ -4052,6 +5185,32 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 				spu_log.warning("[0x%x] At 0x%x: Undetected interrupt branch target (ra=%d)", entry_point, pos, op.ra);
 			}
 
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(ARCH_ARM64))
+			if (type == spu_itype::BIZ || type == spu_itype::BINZ || type == spu_itype::BIHZ || type == spu_itype::BIHNZ)
+			{
+				// ARMSX3: a conditional branch through a register that may be a loop going back to this
+				// program's own start. The Last of Us ends its software-pipelined SPU loops that way (binz
+				// r57 at 0x074dc, with r57 = 0x073f8 the program's entry in every capture), and with no
+				// target known here each trip round the loop left through the dispatcher: the registers
+				// stored, the whole program's code checked again on entry, the registers loaded again.
+				// The entry is offered as a target, which the LLVM recompiler takes only when the register
+				// holds it at run time (cond_branch_indirect) and otherwise leaves as before. It is the edge
+				// a direct branch back to the entry would make: the entry block gets the state check
+				// every loop head gets. Safe block size only, and not after a SYNC or with D or E set.
+				//
+				// A block that starts inside this one gets the branch analysed again, maybe with the
+				// register known by then: drop an edge an earlier pass made, as nothing else in this case
+				// gives a conditional indirect branch an edge to the entry in Safe mode.
+				std::erase(m_preds[entry_point], pos);
+
+				if (!(af & vf::is_const) && !op.d && !op.e && !sync && g_cfg.core.spu_block_size == spu_block_size_type::safe)
+				{
+					m_targets[pos].push_back(entry_point);
+					add_block(entry_point);
+				}
+			}
+
+#endif
 			if (!(af & vf::is_const) || op.e)
 			{
 				// Possible unknown target
@@ -7256,7 +8415,15 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			{
 				const reg_state_t& rt = vregs[op.rt];
 
+#ifdef __APPLE__
+				// The CEQI result carries the read's origin with is_instruction false, so only the full state tells it from the count
+				const bool tests_count = rt == rchcnt_loop->ch_state;
+				const bool tests_product = !(rchcnt_loop->ch_product & vf::is_null) && rt == rchcnt_loop->ch_product;
+
+				if (tests_count || tests_product)
+#else
 				if (rt.is_instruction && (rchcnt_loop->ch_state.origin == rt.origin || rchcnt_loop->ch_product.origin == rt.origin))
+#endif
 				{
 					if (rchcnt_loop->conditioned)
 					{
@@ -7267,7 +8434,13 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 
 					rchcnt_loop->conditioned = true;
 					rchcnt_loop->branch_pc = pos;
+#ifdef __APPLE__
+
+					const bool negate = tests_product && rchcnt_loop->product_test_negate;
+					rchcnt_loop->branch_target = negate != (type == spu_itype::BRZ) ? target : next_pc;
+#else
 					rchcnt_loop->branch_target = rchcnt_loop->product_test_negate != (type == spu_itype::BRZ) ? target : next_pc;
+#endif
 				}
 
 				break;
@@ -9171,7 +10344,11 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 
 			if (rchcnt_loop->active)
 			{
+#ifdef __APPLE__
+				if (ra == rchcnt_loop->ch_state)
+#else
 				if (ra.is_instruction && ra.origin == rchcnt_loop->ch_state.origin)
+#endif
 				{
 					if (op.si10 != 0 && op.si10 != 1)
 					{
@@ -9180,7 +10357,13 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 					}
 
 					rchcnt_loop->ch_product = vregs[op.rt];
+#ifdef __APPLE__
+
+					// CEQI count,0 is all ones on an empty channel, so a branch on it is taken the other way round
+					rchcnt_loop->product_test_negate = op.si10 == 0;
+#else
 					rchcnt_loop->product_test_negate = op.si10 == 1;
+#endif
 				}
 			}
 
@@ -9561,25 +10744,20 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 				// match and simply keeps the old path. The sibling pattern at 0x17ff8 was also
 				// refused and is deliberately NOT listed: it has not been disassembled, and the
 				// safety condition here is a property of the code, not of the function's name.
-				// NOTE: PUTLLC16's success notify is aimed at the wrong address.
-				//
-				// PUTLLC16's success path notifies on the RESERVATION COUNTER word
-				// (SPULLVMRecompiler.cpp:1464 passes rptr, built from reserv_base_addr =
-				// vm::g_reservations), but every reservation waiter in this tree parks on
-				// g_resrv_waiters_count[...].wait_flag instead. atomic_wait_engine hashes the address,
-				// so that notify and those waits never meet: a PUTLLC16 commit advances the counter and
-				// changes the line while no parked SPU or PPU is woken, and they recover only via their
-				// 50-200us poll timeouts.
+				// PUTLLC16's success notify used to miss every waiter: it woke waiters on the
+				// RESERVATION COUNTER word, while every reservation waiter in this tree parks on
+				// g_resrv_waiters_count[...].wait_flag, so a PUTLLC16 commit changed the line and
+				// woke no one, and waiters recovered only on their 50-200us poll timeouts. Both
+				// success paths in SPULLVMRecompiler.cpp now call vm::reservation_notifier_notify
+				// with the version they replaced, the same wake do_putllc gives.
 				//
 				// Upstream never trips this because its whitelist holds only a "disabled_"-prefixed
 				// placeholder, so PUTLLC16 is never installed. Admitting this hash made the path LIVE,
 				// and the gate is a hash of guest bytes -- so every title shipping the same cellSync
 				// build inherits it, not just the one it was verified against.
 				//
-				// KEPT: withdrawing it was measured against Soul Calibur V's hang and changed nothing,
-				// and Sonic '06 measured faster WITH it -- waiters still recover on their 50-200us poll
-				// timeouts, so the missed wake costs latency rather than correctness. The notify target
-				// is still wrong and should be fixed at the source rather than by dropping this entry.
+				// KEPT through the missed wake: withdrawing it was measured against Soul Calibur V's
+				// hang and changed nothing, and Sonic '06 measured faster WITH it.
 				"WA0WuYLrZXrcc6Jyw5EMgYRV2bwo"sv,
 			};
 
@@ -9670,6 +10848,83 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			, pattern.mem_count, pattern.put_pc, value.type == v_relative, value.off18, value.type == v_const, value.type == v_reg2, value.reg, value.runtime16_select, entry_point, func_hash, pattern_hash, +stats.nowrite, ++stats.single, +stats.all);
 	}
 
+#ifdef __APPLE__
+	// A blocking wait skips only empty iterations, so the empty path must do nothing a later iteration does not redo
+	const auto is_simple_channel_loop = [&](u32 read_pc, u32 branch_pc, u32 branch_target)
+	{
+		if (!(branch_target == read_pc && read_pc >= result.lower_bound && branch_pc > read_pc && branch_pc - read_pc <= 32))
+		{
+			return false;
+		}
+
+		if ((branch_pc - result.lower_bound) / 4 >= result.data.size())
+		{
+			return false;
+		}
+
+		const auto decode_at = [&](u32 pc)
+		{
+			return spu_opcode_t{std::bit_cast<be_t<u32>>(result.data[(pc - result.lower_bound) / 4])};
+		};
+
+		const spu_opcode_t read_op = decode_at(read_pc);
+
+		if (g_spu_itype.decode(read_op.opcode) != spu_itype::RCHCNT)
+		{
+			return false;
+		}
+
+		// 0: unrelated, 1: the count or a copy of it, 2: the CEQI comparison
+		std::array<u8, 128> holds{};
+		holds[read_op.rt] = 1;
+		bool seen_ceqi = false;
+
+		for (u32 pc = read_pc + 4; pc < branch_pc; pc += 4)
+		{
+			const spu_opcode_t mid = decode_at(pc);
+
+			switch (g_spu_itype.decode(mid.opcode))
+			{
+			case spu_itype::NOP:
+			case spu_itype::LNOP:
+			{
+				break;
+			}
+			case spu_itype::ORI:
+			{
+				if (mid.si10 != 0 || holds[mid.ra] != 1)
+				{
+					return false;
+				}
+
+				holds[mid.rt] = 1;
+				break;
+			}
+			case spu_itype::CEQI:
+			{
+				if (seen_ceqi || (mid.si10 != 0 && mid.si10 != 1) || holds[mid.ra] != 1)
+				{
+					return false;
+				}
+
+				seen_ceqi = true;
+				holds[mid.rt] = 2;
+				break;
+			}
+			default:
+			{
+				return false;
+			}
+			}
+		}
+
+		const spu_opcode_t branch_op = decode_at(branch_pc);
+		const auto branch_type = g_spu_itype.decode(branch_op.opcode);
+
+		return (branch_type == spu_itype::BRZ || branch_type == spu_itype::BRNZ) && holds[branch_op.rt] != 0 && spu_branch_target(branch_pc, branch_op.i16) == read_pc;
+	};
+
+#endif
 	for (const auto& [read_pc, pattern] : rchcnt_loop_all)
 	{
 		if (pattern.failed || pattern.read_pc == SPU_LS_SIZE)
@@ -9683,6 +10938,13 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			continue;
 		}
 
+#ifdef __APPLE__
+		if (!is_simple_channel_loop(read_pc, pattern.branch_pc, pattern.branch_target))
+		{
+			continue;
+		}
+
+#endif
 		if (inst_attr attr = m_inst_attrs[(read_pc - entry_point) / 4]; attr == inst_attr::none)
 		{
 			add_pattern(inst_attr::rchcnt_loop, read_pc - result.entry_point, 0);
@@ -10038,7 +11300,11 @@ struct spu_llvm_worker
 			}
 
 			// Clear fake LS
+#if defined(__APPLE__) || defined(__ANDROID__)
+			std::memset(ls.data() + start / 4, 0, 4 * size0);
+#else
 			std::memset(ls.data() + start / 4, 0, 4 * (size0 - 1));
+#endif
 		}
 
 		if (set_relax_flag)

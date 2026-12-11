@@ -1,5 +1,8 @@
 #pragma once
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "system_config_types.h"
 #include "Utilities/Config.h"
 
@@ -22,6 +25,10 @@ struct cfg_root : cfg::node
 		cfg::string llvm_cpu{ this, "Use LLVM CPU" };
 		cfg::_int<0, 1024> llvm_threads{ this, "Max LLVM Compile Threads", 0 };
 		cfg::_bool llvm_precompilation{ this, "LLVM Precompilation", true };
+#ifdef __APPLE__
+		// Part of the PPU object name, so not dynamic.
+		cfg::_bool ppu_llvm_early_cse{ this, "PPU LLVM EarlyCSE", false };
+#endif
 		cfg::_enum<thread_scheduler_mode> thread_scheduler{this, "Thread Scheduler Mode", thread_scheduler_mode::os};
 		cfg::_bool set_daz_and_ftz{ this, "Set DAZ and FTZ", false };
 		cfg::_enum<spu_decoder_type> spu_decoder{ this, "SPU Decoder", spu_decoder_type::llvm };
@@ -34,8 +41,18 @@ struct cfg_root : cfg::node
 		cfg::_int<0, 6> preferred_spu_threads{ this, "Preferred SPU Threads", 0, true }; // Number of hardware threads dedicated to heavy simultaneous spu tasks
 		cfg::_int<0, 16> spu_delay_penalty{ this, "SPU delay penalty", 3 }; // Number of milliseconds to block a thread if a virtual 'core' isn't free
 		cfg::_bool spu_loop_detection{ this, "SPU loop detection", false }; // Try to detect wait loops and trigger thread yield
+#ifdef __APPLE__
+		cfg::string spu_poll_park_sites{ this, "SPU Poll Park Sites" };
+#endif
 		cfg::_int<1, 6> max_spurs_threads{ this, "Max SPURS Threads", 6, true }; // HACK. If less then 6, max number of running SPURS threads in each thread group.
 		cfg::_enum<spu_block_size_type> spu_block_size{ this, "SPU Block Size", spu_block_size_type::safe };
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(ARCH_ARM64))
+		// ARMSX3: SPU LLVM compiles the interrupt toggle idioms (a bid or bie to the next instruction)
+		// in line instead of leaving the compiled function at each one; bie with SPU Block Size Mega
+		// only. Part of the SPU object cache key and of the SPU cache file name, so not dynamic. Off
+		// by default; the config database turns it on per title. Contributed by k1r4ct (issue #281).
+		cfg::_bool spu_inline_interrupt_idioms{ this, "SPU Inline Interrupt Idioms", false };
+#endif
 		cfg::_bool spu_accurate_dma{ this, "Accurate SPU DMA", false };
 		cfg::_bool spu_accurate_reservations{ this, "Accurate SPU Reservations", true };
 		cfg::_bool spu_mmio_delay_enabled{ this, "SPU MMIO Delay Enabled", false, true};
@@ -161,6 +178,12 @@ struct cfg_root : cfg::node
 		cfg::_int<0, 4000> display_aspect_permille{ this, "Display Aspect Override", 0, true };
 		cfg::_bool force_high_precision_z_buffer{ this, "Force High Precision Z buffer" };
 		cfg::_bool strict_rendering_mode{ this, "Strict Rendering Mode" };
+		// ARMSX3: on a screen mounted sideways to the picture (a phone held in landscape, the Odin 3
+		// and most handhelds, whose panels are portrait), the Vulkan swapchain is created already
+		// turned (preTransform = the surface's currentTransform) and the frame is turned into it as
+		// the last pass, so the compositor does not have to turn every frame on the GPU. On hands the
+		// turning back to the compositor, as before. Dynamic: the swapchain is rebuilt on a change.
+		cfg::_bool disable_swapchain_prerotation{ this, "Disable Swap Chain Pre-Rotation", false, true };
 		cfg::_enum<framebuffer_aliasing_bias> fb_aliasing_bias{ this, "Framebuffer Aliasing Heuristic Bias", framebuffer_aliasing_bias::_auto, true };
 		cfg::_bool disable_zcull_queries{ this, "Disable ZCull Occlusion Queries", false, true };
 		cfg::_bool disable_video_output{ this, "Disable Video Output", false, true };
@@ -202,7 +225,7 @@ struct cfg_root : cfg::node
 		cfg::_bool disable_msl_fast_math{ this, "Disable MSL Fast Math", false };
 		cfg::_bool disable_async_host_memory_manager{ this, "Disable Asynchronous Memory Manager", false, true };
 		cfg::_enum<output_scaling_mode> output_scaling{ this, "Output Scaling Mode", output_scaling_mode::bilinear, true };
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__APPLE__)
 		// ARMSX3: Lossless Scaling frame generation.
 		//
 		// Default off and it stays off unless the user supplies shaders from their own copy of
@@ -210,6 +233,12 @@ struct cfg_root : cfg::node
 		// because it can be turned off mid-game; turning it ON mid-game still has to rebuild the
 		// shared images, which the present path handles.
 		cfg::_enum<frame_generation_mode> frame_generation{ this, "Frame Generation", frame_generation_mode::off, true };
+
+		// ZeroFG frame generation: Off, or the frames on screen per game frame (x2, x3, x4; the
+		// display refresh caps it). Its own device and its own setting, apart from the LSFG one above;
+		// while it is on, LSFG stays off. Dynamic: off, on and the multiplier switch in game, if the
+		// game started with it on (its device is made at boot).
+		cfg::_enum<zerofg_mode> zerofg{ this, "ZeroFG Frame Generation", zerofg_mode::off, true };
 
 		// Defaults to ON. This selects framegen's 3.1p shader family, which is materially cheaper
 		// than 3.1, and on a mobile GPU the full-quality path costs more than the frames it buys.
@@ -234,7 +263,7 @@ struct cfg_root : cfg::node
 		// purchased copy. Kept here so the shader cache can be rebuilt without asking again.
 		cfg::string frame_generation_dll_path{ this, "Frame Generation Lossless Path", "", true };
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
 		// ARMSX3: absolute path to a RetroArch .slangp preset, used when
 		// Output Scaling Mode is "Shader chain (librashader)". Empty = no chain,
 		// which falls back to a plain blit rather than failing to present.
@@ -267,8 +296,21 @@ struct cfg_root : cfg::node
 			cfg::string adapter{ this, "Adapter", "", true };
 			cfg::_enum<vk_exclusive_fs_mode> exclusive_fullscreen_mode{ this, "Exclusive Fullscreen Mode", vk_exclusive_fs_mode::unspecified};
 			cfg::_bool asynchronous_texture_streaming{ this, "Asynchronous Texture Streaming", false };
+			// ARMSX3: Vulkan only, read once per boot (Emu/RSX/VK/vk_vspec.h). Off by default; the config
+			// database turns it on per title.
+			cfg::_bool vertex_fetch_specialization{ this, "Vertex Fetch Specialization", false };
 			cfg::_enum<vk_gpu_scheduler_mode> asynchronous_scheduler{ this, "Asynchronous Queue Scheduler", vk_gpu_scheduler_mode::safe };
 			cfg::uint<256, 65536> vram_allocation_limit{ this, "VRAM allocation limit (MB)", 65536, false };
+			// ARMSX3: 0 = off. Once this many draws are recorded in the open primary command buffer
+			// and the GPU has finished the previous submit, submit it early instead of leaving the GPU
+			// idle until the next flush point. Values 1-255 count as 256. Read when the renderer starts.
+			cfg::uint<0, 65535> early_submit_draw_threshold{ this, "Early Submit Draw Threshold", 0 };
+			// ARMSX3: off by default; the config database turns it on per title. Read when the renderer
+			// starts. The last command of every primary command buffer a fence poll can ask about (not
+			// those submitted with the caller's own fence) writes a number to mapped memory, and a poll
+			// answers "not yet" from that word, without asking the driver, while the GPU has not reached
+			// it (VKGSRender::arm_completion_marker). Contributed by k1r4ct (issue #281).
+			cfg::_bool fence_poll_completion_markers{ this, "Fence Poll Completion Markers", false };
 #ifdef __ANDROID__
 			// ARMSX3: left on. Android has no Re-BAR; the name only fits desktop cards. RPCS3 counts any
 			// device-local, host-visible, coherent memory type as "BAR", and on a phone that is plain
@@ -391,6 +433,7 @@ struct cfg_root : cfg::node
 		cfg::_int<0, 100> time_stretching_threshold{ this, "Time Stretching Threshold", 75, true };
 		cfg::_enum<microphone_handler> microphone_type{ this, "Microphone Type", microphone_handler::null };
 		cfg::string microphone_devices{ this, "Microphone Devices", "@@@@@@@@@@@@" };
+		cfg::_int<0, 200> voice_chat_mic_volume{ this, "Voice Chat Microphone Volume", 100, true };
 		cfg::_enum<music_handler> music{ this, "Music Handler", music_handler::qt };
 	} audio{ this };
 
@@ -464,6 +507,7 @@ struct cfg_root : cfg::node
 		cfg::_enum<np_psn_status> psn_status{this, "PSN status", np_psn_status::disabled};
 		cfg::string country{this, "PSN Country", "us"};
 		cfg::_bool clans_enabled{this, "Clans Enabled", false};
+		cfg::_bool voice_chat_enabled{this, "Voice Chat Enabled", false, true};
 	} net{this};
 
 	struct node_savestate : cfg::node
@@ -475,6 +519,9 @@ struct cfg_root : cfg::node
 		cfg::_bool compatible_mode{ this, "Compatible Savestate Mode", false }; // SPU emulation optimized for savestate compatibility (off by default for performance reasons)
 		cfg::_bool state_inspection_mode{ this, "Inspection Mode Savestates" }; // Save memory stored in executable files, thus allowing to view state without any files (for debugging)
 		cfg::_bool save_disc_game_data{ this, "Save Disc Game Data", false };
+#ifdef __APPLE__
+		cfg::_bool include_game_cache{ this, "Include Game Cache", true, true };
+#endif
 		cfg::uint<0, 64> max_files{ this, "Maximum SaveState Files", 4 };
 		cfg::uint<0, 1024 * 512> max_files_size{ this, "Maximum SaveState Files Space (MiB)", 4096 };
 	} savestate{this};
@@ -527,3 +574,25 @@ struct cfg_root : cfg::node
 
 extern cfg_root g_cfg;
 extern cfg_root g_backup_cfg;
+
+// The two frame generators, one at a time: ZeroFG when it is on, LSFG otherwise.
+inline bool zerofg_wanted()
+{
+	return g_cfg.video.zerofg != zerofg_mode::off;
+}
+
+inline bool lsfg_wanted()
+{
+	return is_lsfg_mode(g_cfg.video.frame_generation) && !zerofg_wanted();
+}
+
+// ZeroFG's multiplier, 2..4 (2 while it is off).
+inline unsigned zerofg_multiplier()
+{
+	switch (g_cfg.video.zerofg.get())
+	{
+	case zerofg_mode::x3: return 3;
+	case zerofg_mode::x4: return 4;
+	default: return 2;
+	}
+}

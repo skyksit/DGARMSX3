@@ -1,4 +1,7 @@
 #pragma once
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 enum class ppu_decoder_type : unsigned
 {
@@ -369,16 +372,35 @@ enum class frame_generation_mode
 	x4,
 };
 
+// ZeroFG, the other frame generator (rpcs3/Emu/RSX/VK/ZeroFG): its own device, its own setting. The
+// frames on screen per game frame, capped by what the display refresh holds. While it is on, LSFG
+// stays off (lsfg_wanted, system_config.h).
+enum class zerofg_mode
+{
+	off = 0,
+	x2,
+	x3,
+	x4,
+};
+
+// True for the in-process LSFG passes (x2/x3/x4).
+constexpr bool is_lsfg_mode(frame_generation_mode m)
+{
+	return m == frame_generation_mode::x2 || m == frame_generation_mode::x3 || m == frame_generation_mode::x4;
+}
+
 enum class output_scaling_mode
 {
 	nearest,
 	bilinear,
 	fsr,
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
 	// ARMSX3: RetroArch (.slangp) chain via librashader, run as the output pass.
 	// Appended, never inserted -- these are serialised by ordinal in savestates
 	// and per-game configs, so inserting would silently remap existing settings.
 	shader,
+#endif
+#ifdef __ANDROID__
 	// Snapdragon Game Super Resolution: one dispatch and one target against FSR1's two,
 	// written by Qualcomm for Adreno. Same driver requirements as FSR1 or fewer.
 	sgsr,
